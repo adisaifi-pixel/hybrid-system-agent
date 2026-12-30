@@ -1,9 +1,15 @@
+import io
 import os
 import re
 import subprocess
+import threading
+import wave
 import webbrowser
 import tkinter as tk
 from tkinter import scrolledtext, simpledialog, messagebox
+import numpy as np
+import sounddevice as sd
+import speech_recognition as sr
 from google import genai
 from google.genai import types
 
@@ -16,36 +22,36 @@ def try_local_command(text):
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
-    if cmd.startswith("open youtube") or cmd == "youtube":
+    if "youtube" in cmd:
         webbrowser.open("https://www.youtube.com")
         return "Opened YouTube."
-    if cmd.startswith("open instagram") or cmd == "instagram":
+    if "instagram" in cmd:
         webbrowser.open("https://www.instagram.com")
         return "Opened Instagram."
-    if cmd.startswith("open github") or cmd == "github":
+    if "github" in cmd:
         webbrowser.open("https://github.com")
         return "Opened GitHub."
     if cmd.startswith("search "):
         query = cmd.replace("search ", "", 1).strip()
         webbrowser.open(f"https://www.google.com/search?q={query}")
         return f"Searched Google for: {query}"
-    if cmd in ("open chrome", "chrome"):
+    if "chrome" in cmd:
         subprocess.Popen(["cmd", "/c", "start", "chrome"], shell=True)
         return "Opened Chrome."
-    if cmd in ("open notepad", "notepad"):
+    if "notepad" in cmd:
         subprocess.Popen(["notepad.exe"])
         return "Opened Notepad."
-    if cmd in ("open calculator", "calculator", "calc"):
+    if "calculator" in cmd or cmd == "calc":
         subprocess.Popen(["calc.exe"])
         return "Opened Calculator."
-    if cmd in ("open downloads", "downloads"):
+    if "downloads" in cmd:
         os.startfile(os.path.join(os.path.expanduser("~"), "Downloads"))
         return "Opened Downloads folder."
-    if cmd in ("lock", "lock screen", "lock laptop"):
+    if "lock screen" in cmd or "lock laptop" in cmd or cmd == "lock":
         subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
         return "Locked the screen."
 
-    return None  # Not a local command -> pass to Gemini text brain
+    return None
 
 # --- TIER 2: Text-Only Gemini Brain (For Unfamiliar Tasks) ---
 def ask_gemini_for_command(user_task):
@@ -63,14 +69,50 @@ def ask_gemini_for_command(user_task):
         ),
     )
     raw = response.text.strip()
-    # Strip accidental markdown fences if any
     raw = re.sub(r"^```[a-zA-Z]*\n?|```$", "", raw).strip()
     return raw
 
-# --- Simple Floating UI ---
+# --- Voice Recording (5 seconds) ---
+def record_and_transcribe():
+    fs = 16000
+    seconds = 5
+    log("[MIC] Listening for 5 seconds... speak now!")
+    speak_btn.config(state="disabled", text="Listening...")
+
+    try:
+        audio = sd.rec(int(seconds * fs), samplerate=fs, channels=1, dtype="int16")
+        sd.wait()
+
+        # Save to in-memory WAV for SpeechRecognition
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(fs)
+            wf.writeframes(audio.tobytes())
+        buf.seek(0)
+
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(buf) as source:
+            audio_data = recognizer.record(source)
+
+        text = recognizer.recognize_google(audio_data)
+        log(f"[HEARD] {text}")
+        root.after(0, lambda: (entry.delete(0, tk.END), entry.insert(0, text), run_command()))
+    except sr.UnknownValueError:
+        log("[MIC] Could not understand audio. Try speaking closer to the mic.")
+    except Exception as e:
+        log(f"[MIC ERROR] {e}")
+    finally:
+        root.after(0, lambda: speak_btn.config(state="normal", text="Speak"))
+
+def on_speak():
+    threading.Thread(target=record_and_transcribe, daemon=True).start()
+
+# --- Floating UI ---
 root = tk.Tk()
 root.title("Hybrid System Agent")
-root.geometry("430x310")
+root.geometry("430x320")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
 
@@ -78,8 +120,7 @@ log_box = scrolledtext.ScrolledText(root, height=11, bg="#1f2937", fg="#f3f4f6",
 log_box.pack(fill="both", expand=True, padx=10, pady=8)
 
 def log(msg):
-    log_box.insert(tk.END, msg + "\n")
-    log_box.see(tk.END)
+    root.after(0, lambda: (log_box.insert(tk.END, msg + "\n"), log_box.see(tk.END)))
 
 entry = tk.Entry(root, bg="#374151", fg="white", insertbackground="white", font=("Segoe UI", 10))
 entry.pack(fill="x", padx=10, pady=(0, 6))
@@ -92,13 +133,11 @@ def run_command(event=None):
     entry.delete(0, tk.END)
     log(f"> {text}")
 
-    # 1. Try fast local command first (0 API cost)
     local_result = try_local_command(text)
     if local_result:
         log(f"[LOCAL] {local_result}")
         return
 
-    # 2. Unfamiliar task -> Ask Gemini (Text Only)
     if client is None:
         key = simpledialog.askstring("Gemini API Key", "Paste your Gemini API Key (only used for unfamiliar tasks):", show="*")
         if not key:
@@ -109,8 +148,6 @@ def run_command(event=None):
     try:
         ps_cmd = ask_gemini_for_command(text)
         log(f"[AI PLAN] {ps_cmd}")
-
-        # Safety check: ask before running AI-generated PowerShell
         if messagebox.askyesno("Confirm AI Command", f"Run this PowerShell command?\n\n{ps_cmd}"):
             subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd])
             log("[DONE] Executed command.")
@@ -120,8 +157,13 @@ def run_command(event=None):
         log(f"[ERROR] {e}")
 
 entry.bind("<Return>", run_command)
-tk.Button(root, text="Run", command=run_command, bg="#2563eb", fg="white").pack(pady=(0, 10))
 
-log("Ready! Local commands run instantly with 0 API calls.")
-log("Unfamiliar tasks use Gemini (text only) + your confirmation.")
+btn_frame = tk.Frame(root, bg="#111827")
+btn_frame.pack(pady=(0, 10))
+
+tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=14).pack(side="left", padx=6)
+speak_btn = tk.Button(btn_frame, text="Speak", command=on_speak, bg="#16a34a", fg="white", width=14)
+speak_btn.pack(side="left", padx=6)
+
+log("Ready! Type a command or click Speak (5s mic recording).")
 root.mainloop()
