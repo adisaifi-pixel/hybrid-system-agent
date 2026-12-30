@@ -86,11 +86,22 @@ def ask_gemini_for_command(user_task):
     raw = re.sub(r"^```[a-zA-Z]*\n?|```$", "", raw).strip()
     return raw
 
-# --- Voice Recording (5s, Auto-Boost + Indian English/Hinglish) ---
+# --- Voice Recording (5s, Direct to Gemini — No FLAC / No WinError 50) ---
 def record_and_transcribe():
+    global client
     if not VOICE_OK:
         log(f"[VOICE DISABLED] {VOICE_ERR}")
         return
+    if not GENAI_OK:
+        log(f"[AI DISABLED] {GENAI_ERR}")
+        return
+
+    if client is None:
+        key = simpledialog.askstring("Gemini API Key", "Paste your Gemini API Key to enable voice:", show="*")
+        if not key:
+            log("[MIC] Cancelled (no API key).")
+            return
+        client = genai.Client(api_key=key.strip())
 
     fs = 16000
     seconds = 5
@@ -104,7 +115,7 @@ def record_and_transcribe():
         peak = int(np.max(np.abs(audio)))
         log(f"[MIC] Peak level: {peak} / 32767")
         if peak < 200:
-            log("[MIC] Audio is almost silent! Check Windows mic permissions or input volume.")
+            log("[MIC] Audio is almost silent! Speak closer to the mic.")
             return
 
         if peak < 15000:
@@ -116,26 +127,28 @@ def record_and_transcribe():
             wf.setsampwidth(2)
             wf.setframerate(fs)
             wf.writeframes(audio.tobytes())
-        buf.seek(0)
+        wav_bytes = buf.getvalue()
 
-        recognizer = sr.Recognizer()
-        with sr.AudioFile(buf) as source:
-            audio_data = recognizer.record(source)
-
-        text = recognizer.recognize_google(audio_data, language="en-IN")
+        # Send WAV directly to Gemini (understands Hindi, English & Hinglish)
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash-lite",
+            contents=[
+                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                "Transcribe what the user said in a single short English or Hinglish command. Return ONLY the command text, nothing else.",
+            ],
+        )
+        text = resp.text.strip()
         log(f"[HEARD] {text}")
         root.after(0, lambda: (entry.delete(0, tk.END), entry.insert(0, text), run_command()))
-    except sr.UnknownValueError:
-        log("[MIC] Could not understand audio. Try speaking clearly closer to the mic.")
     except Exception as e:
         log(f"[MIC ERROR] {e}")
     finally:
         root.after(0, lambda: speak_btn.config(state="normal", text="Speak"))
 
-def on_speak():
-    threading.Thread(target=record_and_transcribe, daemon=True).start()
 
 # --- Floating UI ---
+def on_speak():
+    threading.Thread(target=record_and_transcribe, daemon=True).start()
 root = tk.Tk()
 root.title("Hybrid System Agent")
 root.geometry("430x320")
