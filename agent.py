@@ -20,7 +20,6 @@ except Exception as e:
 try:
     import numpy as np
     import sounddevice as sd
-    import speech_recognition as sr
     VOICE_OK = True
     VOICE_ERR = ""
 except Exception as e:
@@ -88,21 +87,6 @@ def ask_gemini_for_command(user_task):
 
 # --- Voice Recording (5s, Direct to Gemini — No FLAC / No WinError 50) ---
 def record_and_transcribe():
-    global client
-    if not VOICE_OK:
-        log(f"[VOICE DISABLED] {VOICE_ERR}")
-        return
-    if not GENAI_OK:
-        log(f"[AI DISABLED] {GENAI_ERR}")
-        return
-
-    if client is None:
-        key = simpledialog.askstring("Gemini API Key", "Paste your Gemini API Key to enable voice:", show="*")
-        if not key:
-            log("[MIC] Cancelled (no API key).")
-            return
-        client = genai.Client(api_key=key.strip())
-
     fs = 16000
     seconds = 5
     log("[MIC] Listening for 5 seconds... speak now!")
@@ -145,10 +129,26 @@ def record_and_transcribe():
     finally:
         root.after(0, lambda: speak_btn.config(state="normal", text="Speak"))
 
+# --- Main-thread handler for Speak button (fixes TclError) ---
+def on_speak():
+    global client
+    if not VOICE_OK:
+        log(f"[VOICE DISABLED] {VOICE_ERR}")
+        return
+    if not GENAI_OK:
+        log(f"[AI DISABLED] {GENAI_ERR}")
+        return
+
+    if client is None:
+        key = simpledialog.askstring("Gemini API Key", "Paste your Gemini API Key to enable voice:", show="*")
+        if not key:
+            log("[MIC] Cancelled (no API key).")
+            return
+        client = genai.Client(api_key=key.strip())
+
+    threading.Thread(target=record_and_transcribe, daemon=True).start()
 
 # --- Floating UI ---
-def on_speak():
-    threading.Thread(target=record_and_transcribe, daemon=True).start()
 root = tk.Tk()
 root.title("Hybrid System Agent")
 root.geometry("430x320")
