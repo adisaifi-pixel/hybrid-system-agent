@@ -74,7 +74,7 @@ def ask_gemini_for_command(user_task):
         "Reply ONLY with the raw PowerShell command—no explanations, no markdown backticks."
     )
     response = client.models.generate_content(
-        model="gemini-2.5-flash-lite",
+        model="gemini-3.5-flash-lite",
         contents=user_task,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
@@ -115,7 +115,7 @@ def record_and_transcribe():
 
         # Send WAV directly to Gemini (understands Hindi, English & Hinglish)
         resp = client.models.generate_content(
-            model="gemini-2.5-flash-lite",
+            model="gemini-3.5-flash-lite",
             contents=[
                 types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
                 "Transcribe what the user said in a single short English or Hinglish command. Return ONLY the command text, nothing else.",
