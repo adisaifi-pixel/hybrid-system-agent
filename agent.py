@@ -31,6 +31,7 @@ BRIDGE_RULES = (
     '{"type":"gui","action":"scroll","amount":-600,"say":"..."} | '
     '{"type":"gui","action":"hotkey","keys":["ctrl","w"],"say":"..."} | '
     '{"type":"gui","action":"search_active","query":"...","say":"..."} | '
+    '{"type":"gui","action":"type","text":"...","say":"..."} | '
     '{"type":"gui","action":"click","say":"..."} | '
     '{"type":"url","url":"https://...","say":"..."} | '
     '{"type":"ps","cmd":"<safe Windows PowerShell>","say":"..."} | '
@@ -181,6 +182,11 @@ def handle_bridge_message(raw_text):
     if mtype == "ping":
         send_ws_json({"type": "pong"})
         return
+    if mtype == "voice_command":
+        text = (msg.get("text") or "").strip()
+        if text:
+            threading.Thread(target=process_text, args=(text,), daemon=True).start()
+        return
     if mtype == "bridge_reply":
         req_id = msg.get("id", "")
         with pending_lock:
@@ -258,6 +264,8 @@ def start_ws_server():
 # --- LAYER 1: Instant Local Shortcuts (0 API, ~0.05s) ---
 def try_local_command(text, active_title):
     cmd = text.lower().strip()
+    is_compound = any(sep in cmd for sep in (" and ", " aur ", " then ", " phir "))
+
     if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
         focus_previous_if_self()
         pyautogui.scroll(-600)
@@ -304,6 +312,11 @@ def try_local_command(text, active_title):
                 pyautogui.press("enter")
                 return f"Searched '{query}' in browser ({win})."
             return None
+
+    # Compound commands ("open youtube and search...") go to Gemini Bridge
+    if is_compound:
+        return None
+
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
@@ -344,6 +357,8 @@ def execute_ai_result(data, user_label):
             pyautogui.hotkey(*data["keys"])
         elif action == "click":
             pyautogui.click()
+        elif action == "type" and data.get("text"):
+            pyautogui.write(str(data["text"]), interval=0.02)
         elif action == "search_active" and data.get("query"):
             if "youtube" in win.lower():
                 pyautogui.press("/")
@@ -451,9 +466,9 @@ btn_frame = tk.Frame(root, bg="#111827")
 btn_frame.pack(pady=(0, 10))
 
 tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=14).pack(side="left", padx=6)
-tk.Button(btn_frame, text="Voice (Win+H)", command=trigger_win_voice, bg="#16a34a", fg="white", width=14).pack(side="left", padx=6)
+tk.Button(btn_frame, text="Win+H Backup", command=trigger_win_voice, bg="#16a34a", fg="white", width=14).pack(side="left", padx=6)
 
 threading.Thread(target=start_ws_server, daemon=True).start()
 log("Ready! API-free mode + Localhost WebSocket Bridge ON.")
-log("Click 'Voice (Win+H)' or type a command.")
+log("Chrome toolbar mein 'H' icon dabakar Continuous Mic ON karo.")
 root.mainloop()
