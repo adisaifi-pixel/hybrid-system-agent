@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 import webbrowser
+from urllib.parse import quote_plus
 import pyautogui
 import tkinter as tk
 from tkinter import scrolledtext, messagebox
@@ -18,12 +19,19 @@ from tkinter import scrolledtext, messagebox
 WS_HOST = "127.0.0.1"
 WS_PORT = 8765
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+BRIDGE_WATCHDOG_SEC = 30
 
 chat_history = []
 active_ws = None
 ws_send_lock = threading.Lock()
 pending_lock = threading.Lock()
 pending_requests = {}
+
+bridge_lock = threading.Lock()
+bridge_busy = False
+bridge_busy_since = 0.0
+active_req_id = None
+queued_command = None
 
 BRIDGE_RULES = (
     "You are a fast Windows 11 desktop agent. Reply ONLY with a single-line valid JSON "
@@ -53,7 +61,6 @@ def get_active_window_title():
         return "Unknown"
 
 def focus_previous_if_self():
-    """If focus is currently on our own Agent window, switch back to the previous app."""
     title = get_active_window_title()
     if "Hybrid System Agent" in title:
         pyautogui.hotkey("alt", "tab")
@@ -73,6 +80,40 @@ def remember(user_msg, assistant_msg):
     chat_history.append(f"Assistant: {assistant_msg}")
     if len(chat_history) > 20:
         del chat_history[:2]
+
+def open_in_edge(url=None):
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for exe in candidates:
+        if os.path.exists(exe):
+            subprocess.Popen([exe, url] if url else [exe])
+            return
+    if url:
+        subprocess.Popen(["cmd", "/c", "start", "", "msedge", url])
+    else:
+        subprocess.Popen(["cmd", "/c", "start", "", "msedge"])
+
+def extract_search_query(raw_text):
+    m = re.search(r"\bsearch(?:\s+for)?\s+(.+)$", raw_text, re.IGNORECASE)
+    if m:
+        q = m.group(1).strip()
+        q = re.sub(
+            r"\s+(?:on\s+youtube|in\s+youtube|on\s+edge|in\s+edge|on\s+google|on\s+search\s+(?:bar|window)|karo)$",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip()
+        return q or None
+    m2 = re.search(
+        r"\b(?:youtube|google|edge)\s+(?:par|pe|mein|me)\s+(.+?)\s+search(?:\s+karo)?$",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if m2:
+        return m2.group(1).strip() or None
+    return None
 
 # --- PURE-PYTHON LOCALHOST WEBSOCKET SERVER (RFC 6455) ---
 def recv_exact(conn, n):
@@ -173,7 +214,14 @@ def ws_handshake(conn):
     conn.sendall(resp.encode("latin1"))
     return True
 
+def schedule_queued_command(cmd, delay=0.35):
+    def runner():
+        time.sleep(delay)
+        process_text(cmd)
+    threading.Thread(target=runner, daemon=True).start()
+
 def handle_bridge_message(raw_text):
+    global bridge_busy, active_req_id, queued_command
     try:
         msg = json.loads(raw_text)
     except Exception:
@@ -193,15 +241,38 @@ def handle_bridge_message(raw_text):
             user_label = pending_requests.pop(req_id, "[bridge]")
         data = parse_json_reply(msg.get("text", ""))
         root.after(0, lambda d=data, lbl=user_label: execute_ai_result(d, lbl))
+
+        next_cmd = None
+        with bridge_lock:
+            if req_id == active_req_id or active_req_id is None:
+                bridge_busy = False
+                active_req_id = None
+                if queued_command:
+                    next_cmd = queued_command
+                    queued_command = None
+        if next_cmd:
+            schedule_queued_command(next_cmd, 0.35)
         return
     if mtype == "bridge_error":
         req_id = msg.get("id", "")
+        err_msg = msg.get("message", "Unknown error")
         with pending_lock:
             pending_requests.pop(req_id, None)
-        log(f"[BRIDGE ERROR] {msg.get('message', 'Unknown error')}")
+        log(f"[BRIDGE ERROR] {err_msg}")
+
+        next_cmd = None
+        with bridge_lock:
+            if req_id == active_req_id or active_req_id is None:
+                bridge_busy = False
+                active_req_id = None
+                if queued_command and "busy" not in err_msg.lower():
+                    next_cmd = queued_command
+                    queued_command = None
+        if next_cmd:
+            schedule_queued_command(next_cmd, 0.5)
 
 def handle_ws_client(conn):
-    global active_ws
+    global active_ws, bridge_busy, active_req_id, queued_command
     try:
         if not ws_handshake(conn):
             conn.close()
@@ -241,6 +312,10 @@ def handle_ws_client(conn):
     finally:
         if active_ws is conn:
             active_ws = None
+            with bridge_lock:
+                bridge_busy = False
+                active_req_id = None
+                queued_command = None
             set_bridge_status(False)
             log("[BRIDGE] Disconnected. Waiting for Chrome Extension...")
         try:
@@ -263,9 +338,11 @@ def start_ws_server():
 
 # --- LAYER 1: Instant Local Shortcuts (0 API, ~0.05s) ---
 def try_local_command(text, active_title):
-    cmd = text.lower().strip()
-    is_compound = any(sep in cmd for sep in (" and ", " aur ", " then ", " phir "))
+    raw = text.strip()
+    cmd = raw.lower()
+    open_verb = any(w in cmd for w in ("open", "khol", "chalao", "start", "launch"))
 
+    # Instant GUI actions
     if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
         focus_previous_if_self()
         pyautogui.scroll(-600)
@@ -294,8 +371,27 @@ def try_local_command(text, active_title):
         focus_previous_if_self()
         pyautogui.rightClick()
         return "Right-clicked."
+
+    # Instant compound search URLs (no Bridge wait!)
+    if "youtube" in cmd and "search" in cmd:
+        q = extract_search_query(raw)
+        if q:
+            webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(q)}")
+            return f"Searching YouTube for '{q}'."
+    if "edge" in cmd and "search" in cmd:
+        q = extract_search_query(raw)
+        if q:
+            open_in_edge(f"https://www.google.com/search?q={quote_plus(q)}")
+            return f"Searching '{q}' in Microsoft Edge."
+    if ("new tab" in cmd or "google" in cmd) and "search" in cmd:
+        q = extract_search_query(raw)
+        if q:
+            webbrowser.open(f"https://www.google.com/search?q={quote_plus(q)}")
+            return f"Searching Google for '{q}'."
+
+    # Active-tab search
     if cmd.startswith("search ") or "search karo" in cmd:
-        query = re.sub(r"^(search|youtube par|youtube pe)\s+|\s*search karo$", "", cmd).strip()
+        query = re.sub(r"^(search|youtube par|youtube pe)\s+|\s*search karo$", "", raw, flags=re.IGNORECASE).strip()
         if query:
             win = focus_previous_if_self()
             win_low = win.lower()
@@ -313,29 +409,48 @@ def try_local_command(text, active_title):
                 return f"Searched '{query}' in browser ({win})."
             return None
 
-    # Compound commands ("open youtube and search...") go to Gemini Bridge
-    if is_compound:
+    # Other compound commands go to Gemini Bridge
+    if any(sep in cmd for sep in (" and ", " aur ", " then ", " phir ")):
         return None
 
+    # Instant web & app launchers
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
-    if "youtube" in cmd and any(w in cmd for w in ("open", "khol", "chalao")):
+    if "youtube" in cmd and open_verb:
         webbrowser.open("https://www.youtube.com")
         return "Opened YouTube."
-    if "instagram" in cmd and any(w in cmd for w in ("open", "khol")):
+    if "instagram" in cmd and open_verb:
         webbrowser.open("https://www.instagram.com")
         return "Opened Instagram."
-    if "github" in cmd and any(w in cmd for w in ("open", "khol")):
+    if "github" in cmd and open_verb:
         webbrowser.open("https://github.com")
         return "Opened GitHub."
-    if "notepad" in cmd and any(w in cmd for w in ("open", "khol")):
+    if re.search(r"\bedge\b", cmd) and open_verb:
+        open_in_edge()
+        return "Opened Microsoft Edge."
+    if re.search(r"\bchrome\b", cmd) and open_verb:
+        subprocess.Popen(["cmd", "/c", "start", "", "chrome"])
+        return "Opened Google Chrome."
+    if re.search(r"\bword\b", cmd) and open_verb:
+        subprocess.Popen(["cmd", "/c", "start", "", "winword"])
+        return "Opened Microsoft Word."
+    if (re.search(r"\bpowerpoint\b", cmd) or re.search(r"\bppt\b", cmd)) and open_verb:
+        subprocess.Popen(["cmd", "/c", "start", "", "powerpnt"])
+        return "Opened Microsoft PowerPoint."
+    if re.search(r"\bexcel\b", cmd) and open_verb:
+        subprocess.Popen(["cmd", "/c", "start", "", "excel"])
+        return "Opened Microsoft Excel."
+    if "store" in cmd and open_verb:
+        os.startfile("ms-windows-store:")
+        return "Opened Microsoft Store."
+    if "notepad" in cmd and open_verb:
         subprocess.Popen(["notepad.exe"])
         return "Opened Notepad."
     if "calculator" in cmd or cmd == "calc":
         subprocess.Popen(["calc.exe"])
         return "Opened Calculator."
-    if "downloads" in cmd and any(w in cmd for w in ("open", "khol")):
+    if "downloads" in cmd and open_verb:
         os.startfile(os.path.join(os.path.expanduser("~"), "Downloads"))
         return "Opened Downloads folder."
     if "lock screen" in cmd or "lock laptop" in cmd or cmd == "lock":
@@ -394,8 +509,9 @@ def execute_ai_result(data, user_label):
     log(f"[BOT] {say}")
     remember(user_label, say)
 
-# --- ROUTER: Local First -> Chrome Web Chat Bridge ---
+# --- ROUTER: Local First -> 1-Slot Queue -> Chrome Web Chat Bridge ---
 def process_text(text):
+    global bridge_busy, bridge_busy_since, active_req_id, queued_command
     text = text.strip()
     if not text:
         return
@@ -412,7 +528,22 @@ def process_text(text):
         log("[BRIDGE] Not connected yet. Chrome mein HybridBridge extension load karke Gemini tab kholo.")
         return
 
-    req_id = str(uuid.uuid4())
+    with bridge_lock:
+        if bridge_busy and (time.time() - bridge_busy_since > BRIDGE_WATCHDOG_SEC):
+            log("[BRIDGE] Watchdog reset (pichhla reply >30s mein nahi aaya).")
+            bridge_busy = False
+            active_req_id = None
+
+        if bridge_busy:
+            queued_command = text
+            log(f"[QUEUE] Busy — next command saved: {text}")
+            return
+
+        req_id = str(uuid.uuid4())
+        bridge_busy = True
+        bridge_busy_since = time.time()
+        active_req_id = req_id
+
     context = "\n".join(chat_history[-6:])
     prompt = f"{BRIDGE_RULES}\nActive Window: {active_title}\nRecent:\n{context}\nUser: {text}"
     with pending_lock:
@@ -423,6 +554,9 @@ def process_text(text):
     else:
         with pending_lock:
             pending_requests.pop(req_id, None)
+        with bridge_lock:
+            bridge_busy = False
+            active_req_id = None
         log("[BRIDGE] Failed to send. Reconnecting...")
 
 def trigger_win_voice():
