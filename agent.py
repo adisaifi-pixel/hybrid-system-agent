@@ -1,16 +1,41 @@
+import base64
 import ctypes
-import pyautogui
+import hashlib
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import threading
 import time
+import uuid
 import webbrowser
+import pyautogui
 import tkinter as tk
 from tkinter import scrolledtext, messagebox
 
+WS_HOST = "127.0.0.1"
+WS_PORT = 8765
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
 chat_history = []
+active_ws = None
+ws_send_lock = threading.Lock()
+pending_lock = threading.Lock()
+pending_requests = {}
+
+BRIDGE_RULES = (
+    "You are a fast Windows 11 desktop agent. Reply ONLY with a single-line valid JSON "
+    "(no markdown, no explanation) using ONE of these formats: "
+    '{"type":"gui","action":"scroll","amount":-600,"say":"..."} | '
+    '{"type":"gui","action":"hotkey","keys":["ctrl","w"],"say":"..."} | '
+    '{"type":"gui","action":"search_active","query":"...","say":"..."} | '
+    '{"type":"gui","action":"click","say":"..."} | '
+    '{"type":"url","url":"https://...","say":"..."} | '
+    '{"type":"ps","cmd":"<safe Windows PowerShell>","say":"..."} | '
+    '{"type":"reply","say":"<short answer>"}'
+)
 
 # --- ACTIVE WINDOW DETECTOR (Windows built-in, zero extra packages) ---
 def get_active_window_title():
@@ -47,6 +72,188 @@ def remember(user_msg, assistant_msg):
     chat_history.append(f"Assistant: {assistant_msg}")
     if len(chat_history) > 20:
         del chat_history[:2]
+
+# --- PURE-PYTHON LOCALHOST WEBSOCKET SERVER (RFC 6455) ---
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def send_ws_frame(conn, opcode, payload_bytes):
+    if conn is None:
+        return False
+    length = len(payload_bytes)
+    header = bytearray([0x80 | opcode])
+    if length <= 125:
+        header.append(length)
+    elif length <= 65535:
+        header.append(126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", length))
+    try:
+        with ws_send_lock:
+            conn.sendall(bytes(header) + payload_bytes)
+        return True
+    except Exception:
+        return False
+
+def send_ws_json(obj):
+    if active_ws is None:
+        return False
+    data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return send_ws_frame(active_ws, 0x1, data)
+
+def read_ws_frame(conn):
+    hdr = recv_exact(conn, 2)
+    if not hdr:
+        return None
+    b0, b1 = hdr[0], hdr[1]
+    fin = (b0 >> 7) & 1
+    opcode = b0 & 0x0F
+    masked = (b1 >> 7) & 1
+    length = b1 & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if not ext:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = recv_exact(conn, 8)
+        if not ext:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+    if length > 5 * 1024 * 1024:
+        return None
+    mask = recv_exact(conn, 4) if masked else b""
+    if masked and not mask:
+        return None
+    payload = recv_exact(conn, length) if length else b""
+    if payload is None:
+        return None
+    if masked:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return fin, opcode, payload
+
+def ws_handshake(conn):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk or len(data) > 16384:
+            return False
+        data += chunk
+    header_text = data.split(b"\r\n\r\n", 1)[0].decode("latin1", errors="ignore")
+    headers = {}
+    for line in header_text.split("\r\n")[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    if headers.get("upgrade", "").lower() != "websocket":
+        return False
+    origin = headers.get("origin", "")
+    if origin and not origin.startswith("chrome-extension://"):
+        conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        return False
+    ws_key = headers.get("sec-websocket-key", "")
+    if not ws_key:
+        return False
+    accept = base64.b64encode(hashlib.sha1((ws_key + WS_MAGIC).encode("utf-8")).digest()).decode("utf-8")
+    resp = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    conn.sendall(resp.encode("latin1"))
+    return True
+
+def handle_bridge_message(raw_text):
+    try:
+        msg = json.loads(raw_text)
+    except Exception:
+        return
+    mtype = msg.get("type", "")
+    if mtype == "ping":
+        send_ws_json({"type": "pong"})
+        return
+    if mtype == "bridge_reply":
+        req_id = msg.get("id", "")
+        with pending_lock:
+            user_label = pending_requests.pop(req_id, "[bridge]")
+        data = parse_json_reply(msg.get("text", ""))
+        root.after(0, lambda d=data, lbl=user_label: execute_ai_result(d, lbl))
+        return
+    if mtype == "bridge_error":
+        req_id = msg.get("id", "")
+        with pending_lock:
+            pending_requests.pop(req_id, None)
+        log(f"[BRIDGE ERROR] {msg.get('message', 'Unknown error')}")
+
+def handle_ws_client(conn):
+    global active_ws
+    try:
+        if not ws_handshake(conn):
+            conn.close()
+            return
+        old = active_ws
+        active_ws = conn
+        if old is not None and old is not conn:
+            try:
+                old.close()
+            except Exception:
+                pass
+        set_bridge_status(True)
+        log("[BRIDGE] Chrome Extension connected!")
+
+        msg_buf = bytearray()
+        while True:
+            frame = read_ws_frame(conn)
+            if frame is None:
+                break
+            fin, opcode, payload = frame
+            if opcode == 0x8:
+                send_ws_frame(conn, 0x8, b"")
+                break
+            if opcode == 0x9:
+                send_ws_frame(conn, 0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x0):
+                msg_buf.extend(payload)
+                if fin:
+                    text = msg_buf.decode("utf-8", errors="ignore")
+                    msg_buf.clear()
+                    handle_bridge_message(text)
+    except Exception as e:
+        log(f"[BRIDGE DISCONNECT] {e}")
+    finally:
+        if active_ws is conn:
+            active_ws = None
+            set_bridge_status(False)
+            log("[BRIDGE] Disconnected. Waiting for Chrome Extension...")
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def start_ws_server():
+    try:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((WS_HOST, WS_PORT))
+        srv.listen(5)
+        log(f"[BRIDGE] Listening on ws://{WS_HOST}:{WS_PORT}")
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle_ws_client, args=(conn,), daemon=True).start()
+    except Exception as e:
+        log(f"[BRIDGE SERVER ERROR] {e}")
 
 # --- LAYER 1: Instant Local Shortcuts (0 API, ~0.05s) ---
 def try_local_command(text, active_title):
@@ -123,7 +330,7 @@ def try_local_command(text, active_title):
         return "Locked the screen."
     return None
 
-# --- ACTION EXECUTOR (Ready for Chrome Web Chat Bridge replies) ---
+# --- ACTION EXECUTOR ---
 def execute_ai_result(data, user_label):
     kind = data.get("type", "reply")
     say = data.get("say", "")
@@ -172,7 +379,7 @@ def execute_ai_result(data, user_label):
     log(f"[BOT] {say}")
     remember(user_label, say)
 
-# --- ROUTER: Local First -> Web Chat Bridge (next step) ---
+# --- ROUTER: Local First -> Chrome Web Chat Bridge ---
 def process_text(text):
     text = text.strip()
     if not text:
@@ -186,8 +393,22 @@ def process_text(text):
         remember(text, local_result)
         return
 
-    # API removed — complex commands will go to the Chrome Extension WebSocket Bridge
-    log("[BRIDGE] Not connected yet. Next step: attach Chrome Extension bridge.")
+    if active_ws is None:
+        log("[BRIDGE] Not connected yet. Chrome mein HybridBridge extension load karke Gemini tab kholo.")
+        return
+
+    req_id = str(uuid.uuid4())
+    context = "\n".join(chat_history[-6:])
+    prompt = f"{BRIDGE_RULES}\nActive Window: {active_title}\nRecent:\n{context}\nUser: {text}"
+    with pending_lock:
+        pending_requests[req_id] = text
+
+    if send_ws_json({"type": "command", "id": req_id, "prompt": prompt}):
+        log("[BRIDGE] Sent to Gemini tab...")
+    else:
+        with pending_lock:
+            pending_requests.pop(req_id, None)
+        log("[BRIDGE] Failed to send. Reconnecting...")
 
 def trigger_win_voice():
     entry.focus_force()
@@ -203,12 +424,21 @@ def run_command(event=None):
 # --- Floating UI ---
 root = tk.Tk()
 root.title("Hybrid System Agent")
-root.geometry("460x350")
+root.geometry("460x370")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
 
+status_label = tk.Label(root, text="Bridge: Waiting for Chrome Extension...", bg="#111827", fg="#fbbf24", font=("Segoe UI", 9, "bold"))
+status_label.pack(fill="x", padx=10, pady=(6, 0))
+
+def set_bridge_status(connected):
+    if connected:
+        root.after(0, lambda: status_label.config(text="Bridge: Connected (Gemini Web)", fg="#4ade80"))
+    else:
+        root.after(0, lambda: status_label.config(text="Bridge: Waiting for Chrome Extension...", fg="#fbbf24"))
+
 log_box = scrolledtext.ScrolledText(root, height=12, bg="#1f2937", fg="#f3f4f6", font=("Consolas", 9))
-log_box.pack(fill="both", expand=True, padx=10, pady=8)
+log_box.pack(fill="both", expand=True, padx=10, pady=6)
 
 def log(msg):
     root.after(0, lambda m=msg: (log_box.insert(tk.END, m + "\n"), log_box.see(tk.END)))
@@ -223,6 +453,7 @@ btn_frame.pack(pady=(0, 10))
 tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=14).pack(side="left", padx=6)
 tk.Button(btn_frame, text="Voice (Win+H)", command=trigger_win_voice, bg="#16a34a", fg="white", width=14).pack(side="left", padx=6)
 
-log("Ready! API-free mode ON (Layer 1 local shortcuts active).")
+threading.Thread(target=start_ws_server, daemon=True).start()
+log("Ready! API-free mode + Localhost WebSocket Bridge ON.")
 log("Click 'Voice (Win+H)' or type a command.")
 root.mainloop()
