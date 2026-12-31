@@ -42,7 +42,7 @@ stream = None
 FS = 16000
 BLOCK_SIZE = 1024
 SILENCE_THRESHOLD = 450      # Adjust slightly higher if room has fan noise
-SILENCE_SECONDS = 0.9        # Pause duration to trigger command
+SILENCE_SECONDS = 0.6        # Pause duration to trigger command
 MIN_SPEECH_SECONDS = 0.35
 
 SYSTEM_PROMPT = """You are a fast, smart Windows 11 desktop assistant for a user speaking English or Hinglish/Hindi.
@@ -149,7 +149,7 @@ def groq_chat(user_text):
             "Content-Type": "application/json",
         },
         json={
-            "model": "llama-3.3-70b-versatile",
+            "model": "llama-3.1-8b-instant",
             "temperature": 0.1,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
