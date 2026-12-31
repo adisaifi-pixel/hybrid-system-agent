@@ -1,3 +1,4 @@
+import pyautogui
 import io
 import json
 import os
