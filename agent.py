@@ -1,3 +1,4 @@
+import ctypes
 import pyautogui
 import io
 import json
@@ -45,9 +46,35 @@ SILENCE_THRESHOLD = 450      # Adjust slightly higher if room has fan noise
 SILENCE_SECONDS = 0.6        # Pause duration to trigger command
 MIN_SPEECH_SECONDS = 0.35
 
+# --- ACTIVE WINDOW DETECTOR (Zero extra packages, Windows built-in) ---
+def get_active_window_title():
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length == 0:
+            return "Unknown"
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value.strip() or "Unknown"
+    except Exception:
+        return "Unknown"
+
+def focus_previous_if_self():
+    """If focus is currently on our own Agent window, switch back to the previous app."""
+    title = get_active_window_title()
+    if "Hybrid System Agent" in title:
+        pyautogui.hotkey("alt", "tab")
+        time.sleep(0.18)
+        return get_active_window_title()
+    return title
+
 SYSTEM_PROMPT = """You are a fast, smart Windows 11 desktop assistant for a user speaking English or Hinglish/Hindi.
-You remember previous commands and results in this session.
-Understand follow-ups like "uske andar", "usko band karo", "search it", "neeche scroll karo", etc.
+You are given the user's current Active Window Title and recent conversation history.
+Use the Active Window Title to decide smartly:
+- If YouTube is already open in the Active Window, use "search_active" instead of opening a new tab!
+- If the user says "scroll down/up", "neeche/upar karo", "pause", "play", "close tab", use "gui".
+- Understand follow-ups like "uske andar", "usko band karo", "search it", etc.
 
 Always reply with ONLY a valid JSON object (no markdown, no extra text) in ONE of these formats:
 1) {"type": "gui", "action": "scroll", "amount": -600, "say": "Scrolling down"}   (negative = down, positive = up)
@@ -60,37 +87,48 @@ Always reply with ONLY a valid JSON object (no markdown, no extra text) in ONE o
 """
 
 # --- LAYER 1: Instant Local Shortcuts (0 API, 0.1s) ---
-def try_local_command(text):
+def try_local_command(text, active_title):
     cmd = text.lower().strip()
     if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
+        focus_previous_if_self()
         pyautogui.scroll(-600)
         return "Scrolled down."
     if any(w in cmd for w in ("scroll up", "upar scroll", "upar karo")):
+        focus_previous_if_self()
         pyautogui.scroll(600)
         return "Scrolled up."
     if cmd in ("pause", "play", "roko", "resume"):
+        focus_previous_if_self()
         pyautogui.press("space")
         return "Toggled play/pause."
     if any(w in cmd for w in ("close tab", "tab band")):
+        focus_previous_if_self()
         pyautogui.hotkey("ctrl", "w")
         return "Closed active tab."
     if cmd in ("click", "left click"):
+        focus_previous_if_self()
         pyautogui.click()
         return "Clicked at mouse position."
     if cmd == "double click":
+        focus_previous_if_self()
         pyautogui.doubleClick()
         return "Double-clicked."
     if cmd == "right click":
+        focus_previous_if_self()
         pyautogui.rightClick()
         return "Right-clicked."
     if cmd.startswith("search ") or "search karo" in cmd:
         query = re.sub(r"^(search|youtube par|youtube pe)\s+|\s*search karo$", "", cmd).strip()
         if query:
-            pyautogui.press("/")
+            win = focus_previous_if_self()
+            if "youtube" in win.lower() or "youtube" in active_title.lower():
+                pyautogui.press("/")
+            else:
+                pyautogui.hotkey("ctrl", "k")
             time.sleep(0.15)
             pyautogui.write(query, interval=0.02)
             pyautogui.press("enter")
-            return f"Searched '{query}' in active tab."
+            return f"Searched '{query}' in active tab ({win})."
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
@@ -135,6 +173,7 @@ def execute_ai_result(data, user_label):
     say = data.get("say", "")
 
     if kind == "gui":
+        focus_previous_if_self()
         action = data.get("action", "")
         if action == "scroll":
             pyautogui.scroll(int(data.get("amount", -600)))
@@ -188,7 +227,7 @@ def groq_transcribe(wav_bytes):
     resp.raise_for_status()
     return resp.json().get("text", "").strip()
 
-def groq_chat(user_text):
+def groq_chat(user_text, active_title):
     if not GROQ_API_KEY:
         raise RuntimeError("No GROQ_API_KEY")
     context = "\n".join(chat_history[-10:])
@@ -203,7 +242,7 @@ def groq_chat(user_text):
             "temperature": 0.1,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"Recent conversation:\n{context}\n\nUser: {user_text}"},
+                {"role": "user", "content": f"Active Window: {active_title}\nRecent conversation:\n{context}\n\nUser: {user_text}"},
             ],
         },
         timeout=15,
@@ -212,13 +251,13 @@ def groq_chat(user_text):
     return resp.json()["choices"][0]["message"]["content"]
 
 # --- GEMINI (Smart Backup / Fallback) ---
-def gemini_chat(user_text):
+def gemini_chat(user_text, active_title):
     if gemini_client is None:
         raise RuntimeError("No GEMINI_API_KEY")
     context = "\n".join(chat_history[-10:])
     resp = gemini_client.models.generate_content(
         model="gemini-3.5-flash-lite",
-        contents=f"Recent conversation:\n{context}\n\nUser: {user_text}",
+        contents=f"Active Window: {active_title}\nRecent conversation:\n{context}\n\nUser: {user_text}",
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0.1,
@@ -226,7 +265,7 @@ def gemini_chat(user_text):
     )
     return resp.text
 
-def gemini_audio_action(wav_bytes):
+def gemini_audio_action(wav_bytes, active_title):
     if gemini_client is None:
         raise RuntimeError("No GEMINI_API_KEY")
     context = "\n".join(chat_history[-10:])
@@ -234,7 +273,7 @@ def gemini_audio_action(wav_bytes):
         model="gemini-3.5-flash-lite",
         contents=[
             types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-            f"Recent conversation:\n{context}\n\nListen to the user's audio and respond in the required JSON format.",
+            f"Active Window: {active_title}\nRecent conversation:\n{context}\n\nListen to the user's audio and respond in the required JSON format.",
         ],
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
@@ -248,9 +287,10 @@ def process_text(text):
     text = text.strip()
     if not text:
         return
-    log(f"> {text}")
+    active_title = get_active_window_title()
+    log(f"> {text}   [Window: {active_title[:35]}]")
 
-    local_result = try_local_command(text)
+    local_result = try_local_command(text, active_title)
     if local_result:
         log(f"[LOCAL] {local_result}")
         remember(text, local_result)
@@ -259,7 +299,7 @@ def process_text(text):
     # Try Groq first (fast)
     if GROQ_API_KEY:
         try:
-            raw = groq_chat(text)
+            raw = groq_chat(text, active_title)
             data = parse_json_reply(raw)
             root.after(0, lambda: execute_ai_result(data, text))
             return
@@ -269,7 +309,7 @@ def process_text(text):
     # Fallback to Gemini
     if gemini_client is not None:
         try:
-            raw = gemini_chat(text)
+            raw = gemini_chat(text, active_title)
             data = parse_json_reply(raw)
             root.after(0, lambda: execute_ai_result(data, text))
             return
@@ -279,6 +319,7 @@ def process_text(text):
         log("[ERROR] No working API key found (set GROQ_API_KEY or GEMINI_API_KEY).")
 
 def process_audio(wav_bytes):
+    active_title = get_active_window_title()
     # Fast path: Groq Whisper -> Local/LLM Router
     if GROQ_API_KEY:
         try:
@@ -292,7 +333,7 @@ def process_audio(wav_bytes):
     # Fallback: Direct Audio to Gemini (1-call)
     if gemini_client is not None:
         try:
-            raw = gemini_audio_action(wav_bytes)
+            raw = gemini_audio_action(wav_bytes, active_title)
             data = parse_json_reply(raw)
             root.after(0, lambda: execute_ai_result(data, "[voice]"))
         except Exception as e:
