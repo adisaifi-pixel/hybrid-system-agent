@@ -47,17 +47,50 @@ MIN_SPEECH_SECONDS = 0.35
 
 SYSTEM_PROMPT = """You are a fast, smart Windows 11 desktop assistant for a user speaking English or Hinglish/Hindi.
 You remember previous commands and results in this session.
-Understand follow-ups like "uske andar", "usko band karo", "search it", "same folder", etc.
+Understand follow-ups like "uske andar", "usko band karo", "search it", "neeche scroll karo", etc.
 
 Always reply with ONLY a valid JSON object (no markdown, no extra text) in ONE of these formats:
-1) {"type": "ps", "cmd": "<single safe Windows PowerShell command>", "say": "<very short Hinglish/English status>"}
-2) {"type": "url", "url": "<https://...>", "say": "<very short status>"}
-3) {"type": "reply", "say": "<short helpful answer if no system action is needed>"}
+1) {"type": "gui", "action": "scroll", "amount": -600, "say": "Scrolling down"}   (negative = down, positive = up)
+2) {"type": "gui", "action": "hotkey", "keys": ["ctrl", "w"], "say": "Closing tab"}
+3) {"type": "gui", "action": "search_active", "query": "trending song", "say": "Searching in active tab"}
+4) {"type": "gui", "action": "click", "say": "Clicking"}
+5) {"type": "ps", "cmd": "<single safe Windows PowerShell command>", "say": "<short status>"}
+6) {"type": "url", "url": "<https://...>", "say": "<short status>"}
+7) {"type": "reply", "say": "<short helpful answer if no system action is needed>"}
 """
 
 # --- LAYER 1: Instant Local Shortcuts (0 API, 0.1s) ---
 def try_local_command(text):
     cmd = text.lower().strip()
+    if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
+        pyautogui.scroll(-600)
+        return "Scrolled down."
+    if any(w in cmd for w in ("scroll up", "upar scroll", "upar karo")):
+        pyautogui.scroll(600)
+        return "Scrolled up."
+    if cmd in ("pause", "play", "roko", "resume"):
+        pyautogui.press("space")
+        return "Toggled play/pause."
+    if any(w in cmd for w in ("close tab", "tab band")):
+        pyautogui.hotkey("ctrl", "w")
+        return "Closed active tab."
+    if cmd in ("click", "left click"):
+        pyautogui.click()
+        return "Clicked at mouse position."
+    if cmd == "double click":
+        pyautogui.doubleClick()
+        return "Double-clicked."
+    if cmd == "right click":
+        pyautogui.rightClick()
+        return "Right-clicked."
+    if cmd.startswith("search ") or "search karo" in cmd:
+        query = re.sub(r"^(search|youtube par|youtube pe)\s+|\s*search karo$", "", cmd).strip()
+        if query:
+            pyautogui.press("/")
+            time.sleep(0.15)
+            pyautogui.write(query, interval=0.02)
+            pyautogui.press("enter")
+            return f"Searched '{query}' in active tab."
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
@@ -100,6 +133,23 @@ def remember(user_msg, assistant_msg):
 def execute_ai_result(data, user_label):
     kind = data.get("type", "reply")
     say = data.get("say", "")
+
+    if kind == "gui":
+        action = data.get("action", "")
+        if action == "scroll":
+            pyautogui.scroll(int(data.get("amount", -600)))
+        elif action == "hotkey" and data.get("keys"):
+            pyautogui.hotkey(*data["keys"])
+        elif action == "click":
+            pyautogui.click()
+        elif action == "search_active" and data.get("query"):
+            pyautogui.press("/")
+            time.sleep(0.15)
+            pyautogui.write(data["query"], interval=0.02)
+            pyautogui.press("enter")
+        log(f"[GUI] {say or action}")
+        remember(user_label, f"GUI action: {action} {say}")
+        return
 
     if kind == "url" and data.get("url"):
         webbrowser.open(data["url"])
