@@ -1,12 +1,15 @@
 import io
+import json
 import os
 import re
 import subprocess
 import threading
+import time
 import wave
 import webbrowser
 import tkinter as tk
 from tkinter import scrolledtext, simpledialog, messagebox
+import requests
 
 try:
     from google import genai
@@ -26,136 +29,323 @@ except Exception as e:
     VOICE_OK = False
     VOICE_ERR = str(e)
 
-client = None
+# Read keys safely from Windows Environment Variables (never hardcode!)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if (GENAI_OK and GEMINI_API_KEY) else None
 
-# --- TIER 1: Fast Local Commands (0 API Calls, Instant) ---
+chat_history = []
+mic_active = False
+stream = None
+
+FS = 16000
+BLOCK_SIZE = 1024
+SILENCE_THRESHOLD = 450      # Adjust slightly higher if room has fan noise
+SILENCE_SECONDS = 0.9        # Pause duration to trigger command
+MIN_SPEECH_SECONDS = 0.35
+
+SYSTEM_PROMPT = """You are a fast, smart Windows 11 desktop assistant for a user speaking English or Hinglish/Hindi.
+You remember previous commands and results in this session.
+Understand follow-ups like "uske andar", "usko band karo", "search it", "same folder", etc.
+
+Always reply with ONLY a valid JSON object (no markdown, no extra text) in ONE of these formats:
+1) {"type": "ps", "cmd": "<single safe Windows PowerShell command>", "say": "<very short Hinglish/English status>"}
+2) {"type": "url", "url": "<https://...>", "say": "<very short status>"}
+3) {"type": "reply", "say": "<short helpful answer if no system action is needed>"}
+"""
+
+# --- LAYER 1: Instant Local Shortcuts (0 API, 0.1s) ---
 def try_local_command(text):
     cmd = text.lower().strip()
-
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
-    if "youtube" in cmd:
+    if "youtube" in cmd and any(w in cmd for w in ("open", "khol", "chalao")):
         webbrowser.open("https://www.youtube.com")
         return "Opened YouTube."
-    if "instagram" in cmd:
+    if "instagram" in cmd and any(w in cmd for w in ("open", "khol")):
         webbrowser.open("https://www.instagram.com")
         return "Opened Instagram."
-    if "github" in cmd:
+    if "github" in cmd and any(w in cmd for w in ("open", "khol")):
         webbrowser.open("https://github.com")
         return "Opened GitHub."
-    if cmd.startswith("search "):
-        query = cmd.replace("search ", "", 1).strip()
-        webbrowser.open(f"https://www.google.com/search?q={query}")
-        return f"Searched Google for: {query}"
-    if "chrome" in cmd:
-        subprocess.Popen(["cmd", "/c", "start", "chrome"], shell=True)
-        return "Opened Chrome."
-    if "notepad" in cmd:
+    if "notepad" in cmd and any(w in cmd for w in ("open", "khol")):
         subprocess.Popen(["notepad.exe"])
         return "Opened Notepad."
     if "calculator" in cmd or cmd == "calc":
         subprocess.Popen(["calc.exe"])
         return "Opened Calculator."
-    if "downloads" in cmd:
+    if "downloads" in cmd and any(w in cmd for w in ("open", "khol")):
         os.startfile(os.path.join(os.path.expanduser("~"), "Downloads"))
         return "Opened Downloads folder."
     if "lock screen" in cmd or "lock laptop" in cmd or cmd == "lock":
         subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
         return "Locked the screen."
-
     return None
 
-# --- TIER 2: Text-Only Gemini Brain (For Unfamiliar Tasks) ---
-def ask_gemini_for_command(user_task):
-    system_prompt = (
-        "You are a Windows 11 command assistant. "
-        "Convert the user's request into a SINGLE safe Windows PowerShell command. "
-        "Reply ONLY with the raw PowerShell command—no explanations, no markdown backticks."
+def parse_json_reply(raw):
+    raw = re.sub(r"^```[a-zA-Z]*\n?|```$", "", raw.strip()).strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"type": "reply", "say": raw}
+
+def remember(user_msg, assistant_msg):
+    chat_history.append(f"User: {user_msg}")
+    chat_history.append(f"Assistant: {assistant_msg}")
+    if len(chat_history) > 20:
+        del chat_history[:2]
+
+def execute_ai_result(data, user_label):
+    kind = data.get("type", "reply")
+    say = data.get("say", "")
+
+    if kind == "url" and data.get("url"):
+        webbrowser.open(data["url"])
+        log(f"[OPEN] {say or data['url']}")
+        remember(user_label, f"Opened URL {data['url']}")
+        return
+
+    if kind == "ps" and data.get("cmd"):
+        ps_cmd = data["cmd"].strip()
+        log(f"[AI PLAN] {ps_cmd}")
+        if say:
+            log(f"[BOT] {say}")
+        if messagebox.askyesno("Confirm AI Command", f"Run this PowerShell command?\n\n{ps_cmd}"):
+            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd])
+            log("[DONE] Executed.")
+            remember(user_label, f"Executed PowerShell: {ps_cmd}")
+        else:
+            log("[SKIPPED] Cancelled.")
+            remember(user_label, f"User cancelled PowerShell: {ps_cmd}")
+        return
+
+    log(f"[BOT] {say}")
+    remember(user_label, say)
+
+# --- GROQ (Ultra-Fast Primary) ---
+def groq_transcribe(wav_bytes):
+    if not GROQ_API_KEY:
+        raise RuntimeError("No GROQ_API_KEY")
+    resp = requests.post(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+        data={"model": "whisper-large-v3-turbo"},
+        timeout=15,
     )
-    response = client.models.generate_content(
+    resp.raise_for_status()
+    return resp.json().get("text", "").strip()
+
+def groq_chat(user_text):
+    if not GROQ_API_KEY:
+        raise RuntimeError("No GROQ_API_KEY")
+    context = "\n".join(chat_history[-10:])
+    resp = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": "llama-3.3-70b-versatile",
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"Recent conversation:\n{context}\n\nUser: {user_text}"},
+            ],
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+# --- GEMINI (Smart Backup / Fallback) ---
+def gemini_chat(user_text):
+    if gemini_client is None:
+        raise RuntimeError("No GEMINI_API_KEY")
+    context = "\n".join(chat_history[-10:])
+    resp = gemini_client.models.generate_content(
         model="gemini-3.5-flash-lite",
-        contents=user_task,
+        contents=f"Recent conversation:\n{context}\n\nUser: {user_text}",
         config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
+            system_instruction=SYSTEM_PROMPT,
             temperature=0.1,
         ),
     )
-    raw = response.text.strip()
-    raw = re.sub(r"^```[a-zA-Z]*\n?|```$", "", raw).strip()
-    return raw
+    return resp.text
 
-# --- Voice Recording (5s, Direct to Gemini — No FLAC / No WinError 50) ---
-def record_and_transcribe():
-    fs = 16000
-    seconds = 5
-    log("[MIC] Listening for 5 seconds... speak now!")
-    root.after(0, lambda: speak_btn.config(state="disabled", text="Listening..."))
+def gemini_audio_action(wav_bytes):
+    if gemini_client is None:
+        raise RuntimeError("No GEMINI_API_KEY")
+    context = "\n".join(chat_history[-10:])
+    resp = gemini_client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=[
+            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+            f"Recent conversation:\n{context}\n\nListen to the user's audio and respond in the required JSON format.",
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.1,
+        ),
+    )
+    return resp.text
+
+# --- SMART ROUTER: Local -> Groq -> Gemini Fallback ---
+def process_text(text):
+    text = text.strip()
+    if not text:
+        return
+    log(f"> {text}")
+
+    local_result = try_local_command(text)
+    if local_result:
+        log(f"[LOCAL] {local_result}")
+        remember(text, local_result)
+        return
+
+    # Try Groq first (fast)
+    if GROQ_API_KEY:
+        try:
+            raw = groq_chat(text)
+            data = parse_json_reply(raw)
+            root.after(0, lambda: execute_ai_result(data, text))
+            return
+        except Exception as e:
+            log(f"[GROQ FALLBACK] {e}")
+
+    # Fallback to Gemini
+    if gemini_client is not None:
+        try:
+            raw = gemini_chat(text)
+            data = parse_json_reply(raw)
+            root.after(0, lambda: execute_ai_result(data, text))
+            return
+        except Exception as e:
+            log(f"[GEMINI ERROR] {e}")
+    else:
+        log("[ERROR] No working API key found (set GROQ_API_KEY or GEMINI_API_KEY).")
+
+def process_audio(wav_bytes):
+    # Fast path: Groq Whisper -> Local/LLM Router
+    if GROQ_API_KEY:
+        try:
+            text = groq_transcribe(wav_bytes)
+            if text:
+                process_text(text)
+                return
+        except Exception as e:
+            log(f"[GROQ MIC FALLBACK] {e}")
+
+    # Fallback: Direct Audio to Gemini (1-call)
+    if gemini_client is not None:
+        try:
+            raw = gemini_audio_action(wav_bytes)
+            data = parse_json_reply(raw)
+            root.after(0, lambda: execute_ai_result(data, "[voice]"))
+        except Exception as e:
+            log(f"[GEMINI MIC ERROR] {e}")
+    else:
+        log("[ERROR] No API key available for voice.")
+
+# --- CONTINUOUS MIC LOOP (Always-On with Silence Detection) ---
+def continuous_listen():
+    global mic_active
+    speech_chunks = []
+    speaking = False
+    last_voice_time = 0.0
+    speech_start_time = 0.0
+
+    def callback(indata, frames, time_info, status):
+        nonlocal speech_chunks, speaking, last_voice_time, speech_start_time
+        if not mic_active:
+            return
+        peak = int(np.max(np.abs(indata)))
+        now = time.time()
+
+        if peak > SILENCE_THRESHOLD:
+            if not speaking:
+                speaking = True
+                speech_start_time = now
+                speech_chunks = []
+            last_voice_time = now
+            speech_chunks.append(indata.copy())
+        elif speaking:
+            speech_chunks.append(indata.copy())
+            if (now - last_voice_time) >= SILENCE_SECONDS:
+                duration = now - speech_start_time
+                chunks_copy = speech_chunks[:]
+                speaking = False
+                speech_chunks = []
+
+                if duration >= MIN_SPEECH_SECONDS:
+                    audio = np.concatenate(chunks_copy, axis=0)
+                    max_p = int(np.max(np.abs(audio)))
+                    if max_p < 15000 and max_p > 0:
+                        audio = np.clip(audio.astype(np.float32) * (20000.0 / max_p), -32768, 32767).astype(np.int16)
+                    buf = io.BytesIO()
+                    with wave.open(buf, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(FS)
+                        wf.writeframes(audio.tobytes())
+                    wav_bytes = buf.getvalue()
+                    threading.Thread(target=process_audio, args=(wav_bytes,), daemon=True).start()
 
     try:
-        audio = sd.rec(int(seconds * fs), samplerate=fs, channels=1, dtype="int16")
-        sd.wait()
-
-        peak = int(np.max(np.abs(audio)))
-        log(f"[MIC] Peak level: {peak} / 32767")
-        if peak < 200:
-            log("[MIC] Audio is almost silent! Speak closer to the mic.")
-            return
-
-        if peak < 15000:
-            audio = np.clip(audio.astype(np.float32) * (20000.0 / peak), -32768, 32767).astype(np.int16)
-
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(fs)
-            wf.writeframes(audio.tobytes())
-        wav_bytes = buf.getvalue()
-
-        # Send WAV directly to Gemini (understands Hindi, English & Hinglish)
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[
-                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                "Transcribe what the user said in a single short English or Hinglish command. Return ONLY the command text, nothing else.",
-            ],
-        )
-        text = resp.text.strip()
-        log(f"[HEARD] {text}")
-        root.after(0, lambda: (entry.delete(0, tk.END), entry.insert(0, text), run_command()))
+        with sd.InputStream(samplerate=FS, channels=1, dtype="int16", blocksize=BLOCK_SIZE, callback=callback):
+            log("[MIC] Continuous listening ON... speak anytime!")
+            while mic_active:
+                time.sleep(0.1)
     except Exception as e:
         log(f"[MIC ERROR] {e}")
     finally:
-        root.after(0, lambda: speak_btn.config(state="normal", text="Speak"))
+        mic_active = False
+        root.after(0, lambda: speak_btn.config(text="Start Mic", bg="#16a34a"))
+        log("[MIC] Listening stopped.")
 
-# --- Main-thread handler for Speak button (fixes TclError) ---
-def on_speak():
-    global client
+def ensure_keys_if_missing():
+    global GROQ_API_KEY, GEMINI_API_KEY, gemini_client
+    if not GROQ_API_KEY and not GEMINI_API_KEY:
+        key = simpledialog.askstring("API Key Setup", "Paste GEMINI_API_KEY (or leave blank to set later):", show="*")
+        if key:
+            GEMINI_API_KEY = key.strip()
+            if GENAI_OK:
+                gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        gkey = simpledialog.askstring("Groq API Key (Optional)", "Paste GROQ_API_KEY for super-fast voice:", show="*")
+        if gkey:
+            GROQ_API_KEY = gkey.strip()
+
+def toggle_mic():
+    global mic_active
     if not VOICE_OK:
         log(f"[VOICE DISABLED] {VOICE_ERR}")
         return
-    if not GENAI_OK:
-        log(f"[AI DISABLED] {GENAI_ERR}")
+    ensure_keys_if_missing()
+    if not mic_active:
+        mic_active = True
+        speak_btn.config(text="Stop Mic", bg="#dc2626")
+        threading.Thread(target=continuous_listen, daemon=True).start()
+    else:
+        mic_active = False
+
+def run_command(event=None):
+    text = entry.get().strip()
+    if not text:
         return
-
-    if client is None:
-        key = simpledialog.askstring("Gemini API Key", "Paste your Gemini API Key to enable voice:", show="*")
-        if not key:
-            log("[MIC] Cancelled (no API key).")
-            return
-        client = genai.Client(api_key=key.strip())
-
-    threading.Thread(target=record_and_transcribe, daemon=True).start()
+    entry.delete(0, tk.END)
+    ensure_keys_if_missing()
+    threading.Thread(target=process_text, args=(text,), daemon=True).start()
 
 # --- Floating UI ---
 root = tk.Tk()
 root.title("Hybrid System Agent")
-root.geometry("430x320")
+root.geometry("460x350")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
 
-log_box = scrolledtext.ScrolledText(root, height=11, bg="#1f2937", fg="#f3f4f6", font=("Consolas", 9))
+log_box = scrolledtext.ScrolledText(root, height=12, bg="#1f2937", fg="#f3f4f6", font=("Consolas", 9))
 log_box.pack(fill="both", expand=True, padx=10, pady=8)
 
 def log(msg):
@@ -163,54 +353,17 @@ def log(msg):
 
 entry = tk.Entry(root, bg="#374151", fg="white", insertbackground="white", font=("Segoe UI", 10))
 entry.pack(fill="x", padx=10, pady=(0, 6))
-
-def run_command(event=None):
-    global client
-    text = entry.get().strip()
-    if not text:
-        return
-    entry.delete(0, tk.END)
-    log(f"> {text}")
-
-    local_result = try_local_command(text)
-    if local_result:
-        log(f"[LOCAL] {local_result}")
-        return
-
-    if not GENAI_OK:
-        log(f"[AI DISABLED] {GENAI_ERR}")
-        return
-
-    if client is None:
-        key = simpledialog.askstring("Gemini API Key", "Paste your Gemini API Key (only used for unfamiliar tasks):", show="*")
-        if not key:
-            log("[AI] Cancelled (no API key).")
-            return
-        client = genai.Client(api_key=key.strip())
-
-    try:
-        ps_cmd = ask_gemini_for_command(text)
-        log(f"[AI PLAN] {ps_cmd}")
-        if messagebox.askyesno("Confirm AI Command", f"Run this PowerShell command?\n\n{ps_cmd}"):
-            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd])
-            log("[DONE] Executed command.")
-        else:
-            log("[SKIPPED] Command cancelled by user.")
-    except Exception as e:
-        log(f"[ERROR] {e}")
-
 entry.bind("<Return>", run_command)
 
 btn_frame = tk.Frame(root, bg="#111827")
 btn_frame.pack(pady=(0, 10))
 
 tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=14).pack(side="left", padx=6)
-speak_btn = tk.Button(btn_frame, text="Speak", command=on_speak, bg="#16a34a", fg="white", width=14)
+speak_btn = tk.Button(btn_frame, text="Start Mic", command=toggle_mic, bg="#16a34a", fg="white", width=14)
 speak_btn.pack(side="left", padx=6)
 
-log("Ready! Type in the small bar below or click Speak (5s mic).")
-if not VOICE_OK:
-    log(f"[WARNING] Voice issue: {VOICE_ERR}")
-if not GENAI_OK:
-    log(f"[WARNING] Gemini issue: {GENAI_ERR}")
+status_groq = "OK" if GROQ_API_KEY else "Missing"
+status_gemini = "OK" if gemini_client else "Missing"
+log(f"Ready! Groq: {status_groq} | Gemini: {status_gemini}")
+log("Click 'Start Mic' for always-on listening.")
 root.mainloop()
