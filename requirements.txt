@@ -1,5 +1,1 @@
-google-genai
-sounddevice
-numpy
-requests
 pyautogui
