@@ -20,6 +20,7 @@ WS_HOST = "127.0.0.1"
 WS_PORT = 8765
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 BRIDGE_WATCHDOG_SEC = 30
+AUTO_RUN_DELAY_MS = 1200  # Wait after text stops changing before auto-running
 
 chat_history = []
 active_ws = None
@@ -32,6 +33,7 @@ bridge_busy = False
 bridge_busy_since = 0.0
 active_req_id = None
 queued_command = None
+auto_run_after_id = None
 
 BRIDGE_RULES = (
     "You are a fast Windows 11 desktop agent. Reply ONLY with a single-line valid JSON "
@@ -342,7 +344,6 @@ def try_local_command(text, active_title):
     cmd = raw.lower()
     open_verb = any(w in cmd for w in ("open", "khol", "chalao", "start", "launch"))
 
-    # Instant GUI actions
     if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
         focus_previous_if_self()
         pyautogui.scroll(-600)
@@ -372,7 +373,6 @@ def try_local_command(text, active_title):
         pyautogui.rightClick()
         return "Right-clicked."
 
-    # Instant compound search URLs (no Bridge wait!)
     if "youtube" in cmd and "search" in cmd:
         q = extract_search_query(raw)
         if q:
@@ -389,7 +389,6 @@ def try_local_command(text, active_title):
             webbrowser.open(f"https://www.google.com/search?q={quote_plus(q)}")
             return f"Searching Google for '{q}'."
 
-    # Active-tab search
     if cmd.startswith("search ") or "search karo" in cmd:
         query = re.sub(r"^(search|youtube par|youtube pe)\s+|\s*search karo$", "", raw, flags=re.IGNORECASE).strip()
         if query:
@@ -409,11 +408,9 @@ def try_local_command(text, active_title):
                 return f"Searched '{query}' in browser ({win})."
             return None
 
-    # Other compound commands go to Gemini Bridge
     if any(sep in cmd for sep in (" and ", " aur ", " then ", " phir ")):
         return None
 
-    # Instant web & app launchers
     if cmd in ("new tab", "open new tab"):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
@@ -525,12 +522,12 @@ def process_text(text):
         return
 
     if active_ws is None:
-        log("[BRIDGE] Not connected yet. Chrome mein HybridBridge extension load karke Gemini tab kholo.")
+        log("[BRIDGE] Not connected yet. Load HybridBridge in Chrome and open a Gemini tab.")
         return
 
     with bridge_lock:
         if bridge_busy and (time.time() - bridge_busy_since > BRIDGE_WATCHDOG_SEC):
-            log("[BRIDGE] Watchdog reset (pichhla reply >30s mein nahi aaya).")
+            log("[BRIDGE] Watchdog reset (no reply within 30s).")
             bridge_busy = False
             active_req_id = None
 
@@ -559,21 +556,47 @@ def process_text(text):
             active_req_id = None
         log("[BRIDGE] Failed to send. Reconnecting...")
 
+# --- AUTO-RUN WATCHER ---
+def cancel_auto_run():
+    global auto_run_after_id
+    if auto_run_after_id is not None:
+        try:
+            root.after_cancel(auto_run_after_id)
+        except Exception:
+            pass
+        auto_run_after_id = None
+
+def auto_submit_if_ready():
+    global auto_run_after_id
+    auto_run_after_id = None
+    if auto_run_var.get() and entry_var.get().strip():
+        run_command()
+
+def on_entry_change(*_args):
+    global auto_run_after_id
+    cancel_auto_run()
+    if not auto_run_var.get():
+        return
+    if not entry_var.get().strip():
+        return
+    auto_run_after_id = root.after(AUTO_RUN_DELAY_MS, auto_submit_if_ready)
+
 def trigger_win_voice():
     entry.focus_force()
     root.after(120, lambda: pyautogui.hotkey("win", "h"))
 
 def run_command(event=None):
-    text = entry.get().strip()
+    cancel_auto_run()
+    text = entry_var.get().strip()
     if not text:
         return
-    entry.delete(0, tk.END)
+    entry_var.set("")
     threading.Thread(target=process_text, args=(text,), daemon=True).start()
 
 # --- Floating UI ---
 root = tk.Tk()
 root.title("Hybrid System Agent")
-root.geometry("460x370")
+root.geometry("460x400")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
 
@@ -592,17 +615,35 @@ log_box.pack(fill="both", expand=True, padx=10, pady=6)
 def log(msg):
     root.after(0, lambda m=msg: (log_box.insert(tk.END, m + "\n"), log_box.see(tk.END)))
 
-entry = tk.Entry(root, bg="#374151", fg="white", insertbackground="white", font=("Segoe UI", 10))
+entry_var = tk.StringVar()
+auto_run_var = tk.BooleanVar(value=True)
+entry_var.trace_add("write", on_entry_change)
+
+entry = tk.Entry(root, textvariable=entry_var, bg="#374151", fg="white", insertbackground="white", font=("Segoe UI", 10))
 entry.pack(fill="x", padx=10, pady=(0, 6))
 entry.bind("<Return>", run_command)
 
 btn_frame = tk.Frame(root, bg="#111827")
-btn_frame.pack(pady=(0, 10))
+btn_frame.pack(pady=(0, 4))
 
 tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=14).pack(side="left", padx=6)
 tk.Button(btn_frame, text="Win+H Backup", command=trigger_win_voice, bg="#16a34a", fg="white", width=14).pack(side="left", padx=6)
 
+auto_chk = tk.Checkbutton(
+    root,
+    text=f"Auto-Run ({AUTO_RUN_DELAY_MS / 1000:.1f}s after text stops)",
+    variable=auto_run_var,
+    command=lambda: on_entry_change() if auto_run_var.get() else cancel_auto_run(),
+    bg="#111827",
+    fg="#4ade80",
+    selectcolor="#1f2937",
+    activebackground="#111827",
+    activeforeground="#4ade80",
+    font=("Segoe UI", 9),
+)
+auto_chk.pack(pady=(0, 8))
+
 threading.Thread(target=start_ws_server, daemon=True).start()
-log("Ready! API-free mode + Localhost WebSocket Bridge ON.")
-log("Chrome toolbar mein 'H' icon dabakar Continuous Mic ON karo.")
+log("Ready! API-free mode + Localhost WebSocket Bridge + Auto-Run ON.")
+log("Any text entered, pasted, or dictated will auto-run after 1.2s.")
 root.mainloop()
