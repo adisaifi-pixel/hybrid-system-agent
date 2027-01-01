@@ -22,7 +22,10 @@ WS_PORT = 8765
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 BRIDGE_WATCHDOG_SEC = 30
 AUTO_RUN_DELAY_MS = 1200
+AUTO_SCROLL_STEP = 180
+AUTO_SCROLL_INTERVAL = 0.28
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SW_MINIMIZE = 6
 
 chat_history = []
 active_ws = None
@@ -40,6 +43,10 @@ active_req_id = None
 queued_command = None
 auto_run_after_id = None
 mic_is_on = False
+
+# Continuous auto-scroll state
+auto_scroll_lock = threading.Lock()
+auto_scroll_dir = None        # "down" | "up" | None
 
 # Screen-map tracking (Symbol Dictionary v1.0)
 last_ext_hwnd = None
@@ -72,8 +79,9 @@ BRIDGE_RULES = (
     '{"type":"url","url":"https://...","say":""} | '
     '{"type":"ps","cmd":"<safe PS>","say":""} | '
     '{"type":"reply","say":""}. '
+    "For ps cmd: write @D@ instead of dollar-sign and @P@ instead of pipe (no raw dollar or pipe). "
     "Use ONLY IDs from SCREEN (#S=full #D=delta B=btn L=link I=input V=video D=drop C=check M=tab K=icon H=head T=text !=popup *=focus =***=secret). "
-    "Fix voice typos ('Yash'='Yes','net app'='new tab','add'='ad')."
+    "Fix voice typos ('Yash'='Yes','net app'='new tab','add'='ad','cloud/claud'='Claude desktop app')."
 )
 
 # --- WINDOW TRACKER (built-in ctypes, zero extra packages) ---
@@ -136,6 +144,15 @@ def bring_to_front(hwnd):
     except Exception:
         pass
 
+def minimize_window(hwnd):
+    if not hwnd:
+        return False
+    try:
+        ctypes.windll.user32.ShowWindow(hwnd, SW_MINIMIZE)
+        return True
+    except Exception:
+        return False
+
 def focus_previous_if_self():
     hwnd, title = get_foreground_info()
     if "Hybrid System Agent" in title:
@@ -149,11 +166,33 @@ def focus_previous_if_self():
 
 # --- HELPERS ---
 def parse_json_reply(raw):
-    raw = re.sub(r"^```[a-zA-Z]*\n?|```$", "", raw.strip()).strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        return {"type": "reply", "say": raw}
+    text = (raw or "").strip()
+    # Cut Gemini web UI action icon labels appended to innerText
+    text = re.split(
+        r"\n\s*(?:thumb_up|thumb_down|content_copy|more_horiz)\b",
+        text,
+        maxsplit=1,
+    )[0].strip()
+    # Strip markdown code fences if present
+    text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
+    # Repair KaTeX pipe/minus artifacts if any leak through
+    text = (
+        text.replace("\\vert{}", "|")
+        .replace("\\vert", "|")
+        .replace("\u2223", "|")
+        .replace("\u2212", "-")
+    )
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        chunk = text[start:end + 1]
+        repaired = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', chunk)
+        for candidate in (chunk, repaired):
+            try:
+                return json.loads(candidate, strict=False)
+            except Exception:
+                pass
+    return {"type": "reply", "say": text}
 
 def remember(user_msg, assistant_msg):
     chat_history.append(f"User: {user_msg}")
@@ -172,6 +211,32 @@ def open_in_edge(url=None):
             return
     subprocess.Popen(["cmd", "/c", "start", "", "msedge"] + ([url] if url else []))
 
+def launch_claude_desktop():
+    ps_script = (
+        "$ErrorActionPreference = 'SilentlyContinue'; "
+        "$a = Get-StartApps | Where-Object { $_.Name -like '*Claude*' } | Select-Object -First 1; "
+        "if ($a) { Start-Process ('shell:AppsFolder\\' + $a.AppID); Write-Output 'LAUNCHED_APP' } "
+        "else { "
+        "$exe = Join-Path $env:LOCALAPPDATA 'AnthropicClaude\\claude.exe'; "
+        "if (Test-Path $exe) { Start-Process $exe; Write-Output 'LAUNCHED_EXE' } "
+        "else { Write-Output 'NOT_FOUND' } "
+        "}"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out = (res.stdout or "").strip()
+        if "LAUNCHED" in out:
+            return "Opened Claude desktop app."
+        return "Claude desktop app Start Menu ya LocalAppData mein nahi mila."
+    except Exception as e:
+        return f"Claude launch error: {e}"
+
 def clean_search_query(q):
     if not q:
         return None
@@ -182,10 +247,11 @@ def clean_search_query(q):
         q,
         flags=re.IGNORECASE,
     ).strip()
+    q = re.sub(r"^(?:karo|karun|kardo)\s+", "", q, flags=re.IGNORECASE).strip()
     low = q.lower()
     if not q or low in ("karo", "karun", "kar", "kardo", "ab", "is per", "is par", "isme", "usme"):
         return None
-    if low.startswith(("karo ", "karun ", "is per", "is par")):
+    if low.startswith(("is per", "is par")):
         return None
     return q
 
@@ -207,7 +273,7 @@ def extract_search_query(raw_text):
             flags=re.IGNORECASE,
         ).strip()
         return clean_search_query(q)
-    m_en = re.search(r"\bsearch(?:\s+for)?\s+(.+)$", text, re.IGNORECASE)
+    m_en = re.search(r"\bsearch(?:\s+for|\s+karo|\s+kardo|\s+karun|\s+kar)?\s+(.+)$", text, re.IGNORECASE)
     if m_en:
         return clean_search_query(m_en.group(1))
     return None
@@ -223,15 +289,13 @@ def parse_ordinal(cmd):
         return 4
     return None
 
-def scroll_active_window(direction, target_hwnd, target_title):
-    # Chrome tabs: scroll directly inside DOM (works even if mouse sits on agent window!)
+def scroll_active_window(direction, target_hwnd, target_title, step=550):
     if is_chrome_target(target_title) and active_ws is not None:
-        delta_y = -550 if direction == "up" else 550
-        res = request_chrome_rpc("chrome_cmd", {"op": "scroll", "deltaY": delta_y}, timeout=2.5)
+        delta_y = -step if direction == "up" else step
+        res = request_chrome_rpc("chrome_cmd", {"op": "scroll", "deltaY": delta_y}, timeout=2.0)
         if res.get("ok"):
-            last_sent_sig["count"] = 99  # force fresh #S on next scan
+            last_sent_sig["count"] = 99
             return res.get("message", f"Scrolled {direction} (Chrome).")
-    # Fallback for desktop apps (Word, Edge, Explorer, etc.)
     hwnd = target_hwnd
     if hwnd:
         bring_to_front(hwnd)
@@ -240,8 +304,55 @@ def scroll_active_window(direction, target_hwnd, target_title):
         hwnd = get_foreground_info()[0]
     cx, cy = get_window_center(hwnd)
     pyautogui.moveTo(cx, cy)
-    pyautogui.scroll(550 if direction == "up" else -550)
+    pyautogui.scroll(step if direction == "up" else -step)
     return f"Scrolled {direction} ({target_title[:24]})."
+
+# --- CONTINUOUS AUTO-SCROLL WORKER ---
+def start_auto_scroll(direction):
+    global auto_scroll_dir
+    with auto_scroll_lock:
+        auto_scroll_dir = direction
+
+def stop_auto_scroll():
+    global auto_scroll_dir
+    with auto_scroll_lock:
+        was = auto_scroll_dir
+        auto_scroll_dir = None
+    return was is not None
+
+def auto_scroll_worker():
+    while True:
+        with auto_scroll_lock:
+            direction = auto_scroll_dir
+        if not direction:
+            time.sleep(0.15)
+            continue
+        hwnd, title = get_target_window()
+        scroll_active_window(direction, hwnd, title, step=AUTO_SCROLL_STEP)
+        time.sleep(AUTO_SCROLL_INTERVAL)
+
+# --- 2-STEP SEARCH + OPEN NTH RESULT ---
+def search_and_open_nth(url, kind, nth, label):
+    last_sent_sig["url"] = None
+    webbrowser.open(url)
+    def waiter():
+        time.sleep(2.8)
+        if active_ws is None:
+            log("[LOCAL] Chrome bridge disconnected before clicking result.")
+            return
+        last_msg = "page load slow"
+        for _ in range(3):
+            res = request_chrome_rpc("chrome_cmd", {"op": "click_nth", "kind": kind, "index": nth}, timeout=2.5)
+            if res.get("ok"):
+                msg = res.get("message", f"Opened #{nth}.")
+                log(f"[LOCAL] {msg}")
+                remember("auto-click", msg)
+                return
+            last_msg = res.get("message", last_msg)
+            time.sleep(1.0)
+        log(f"[LOCAL] Result #{nth} click nahi hua: {last_msg}")
+    threading.Thread(target=waiter, daemon=True).start()
+    return label
 
 # --- WINDOWS UI AUTOMATION READER (Symbol Dictionary v1.0, zero pip packages) ---
 def scan_windows_ui(hwnd, title):
@@ -626,6 +737,7 @@ def handle_ws_client(conn):
     finally:
         if active_ws is conn:
             active_ws = None
+            stop_auto_scroll()
             wake_all_rpcs("disconnected")
             with bridge_lock:
                 bridge_busy = False
@@ -659,13 +771,46 @@ def try_local_command(text, target_hwnd, target_title):
     open_verb = any(w in cmd for w in ("open", "khol", "chalao", "start", "launch"))
     has_followup = any(w in cmd for w in (" and ", " aur ", " then ", " phir "))
 
-    # 1. Scroll (uses Chrome DOM directly — no mouse cursor issue!)
-    if any(w in cmd for w in ("scroll up", "upar scroll", "upar karo", "thoda upar")):
+    # 1. Stop continuous auto-scroll (skip if negated like "rukna mat")
+    negated_stop = any(
+        p in cmd for p in ("rukna mat", "rukna nahin", "rukna nahi", "nahi rukna", "nahin rukna", "don't stop", "dont stop")
+    )
+    is_stop_cmd = (
+        (not negated_stop and bool(re.search(r"\b(stop|ruko|ruk jao|rukjao|rok do|bas karo|bus karo|band karo)\b", cmd)))
+        or cmd in ("ruk", "bas", "bus")
+    )
+    if is_stop_cmd and stop_auto_scroll():
+        return "Continuous scrolling stopped."
+
+    # 2. Continuous auto-scroll ("continuously scroll / roll", "karte raho", "rukna mat")
+    wants_cont = any(
+        p in cmd for p in (
+            "continuous", "continuously", "auto scroll", "autoscroll", "keep scrolling",
+            "lagatar", "karte raho", "karte rahana", "rukna mat", "rukna nahin", "rukna nahi",
+        )
+    )
+    if wants_cont and any(w in cmd for w in ("scroll", "roll", "page", "neeche", "niche", "upar")):
+        direction = "up" if any(w in cmd for w in ("up", "upar")) else "down"
+        start_auto_scroll(direction)
+        return f"Continuous scroll {direction} ON ('stop' ya 'ruko' bolo rukne ke liye)."
+
+    # 3. Single-step Scroll UP / DOWN (also stops active auto-scroll)
+    is_up_scroll = (
+        any(p in cmd for p in ("scroll up", "upar scroll", "upar karo", "thoda upar", "aur upar", "upar aao", "upar ja"))
+        or cmd in ("upar", "up")
+    )
+    if is_up_scroll:
+        stop_auto_scroll()
         return scroll_active_window("up", target_hwnd, target_title)
-    if any(w in cmd for w in ("scroll", "neeche scroll", "niche scroll", "neeche karo", "niche karo", "thoda niche", "thoda neeche")):
+    is_down_scroll = (
+        any(p in cmd for p in ("scroll", "neeche scroll", "niche scroll", "neeche karo", "niche karo", "thoda niche", "thoda neeche", "aur niche", "aur neeche"))
+        or cmd in ("neeche", "niche", "down")
+    )
+    if is_down_scroll:
+        stop_auto_scroll()
         return scroll_active_window("down", target_hwnd, target_title)
 
-    # 2. Skip Ad (direct YouTube button click, catches voice typo "add")
+    # 4. Skip Ad (direct YouTube button click, catches voice typo "add")
     skip_hit = (
         cmd in ("skip", "skip it", "ad skip", "add skip", "click skip", "click on skip")
         or ("skip" in cmd and any(w in cmd for w in ("ad", "add", "click", "this", "karo", "button")))
@@ -675,7 +820,28 @@ def try_local_command(text, target_hwnd, target_title):
         res = request_chrome_rpc("chrome_cmd", {"op": "skip_ad"}, timeout=2.5)
         return f"Skip Ad -> {res.get('message', 'Done.')}"
 
-    # 3. Direct 1st / 2nd / 3rd / 4th video or website click (no search in same line)
+    # 5. Minimize / Home Screen / Desktop & Claude Desktop App (never opens claude.ai)
+    wants_minimize = any(w in cmd for w in ("minimize", "minimise"))
+    wants_desktop = any(p in cmd for p in ("home screen", "show desktop", "desktop par", "desktop pe"))
+    wants_claude = bool(re.search(r"\b(claude|claud|cloud|klod)\b", cmd))
+
+    if wants_claude and any(w in cmd for w in ("open", "khol", "chalao", "start", "launch", "app", "application", "click")):
+        if wants_minimize:
+            minimize_window(target_hwnd)
+            time.sleep(0.25)
+        return launch_claude_desktop()
+
+    if wants_desktop or (wants_minimize and any(w in cmd for w in ("all", "sab", "home"))):
+        pyautogui.hotkey("win", "d")
+        return "Minimized windows (Desktop)."
+
+    if wants_minimize:
+        if minimize_window(target_hwnd):
+            return f"Minimized {target_title[:28]}."
+        pyautogui.hotkey("win", "down")
+        return "Minimized active window."
+
+    # 6. Direct 1st / 2nd / 3rd / 4th video or website click (no search in same line)
     if not has_followup and "search" not in cmd and is_chrome_target(target_title) and active_ws is not None:
         nth = parse_ordinal(cmd)
         if nth:
@@ -688,7 +854,27 @@ def try_local_command(text, target_hwnd, target_title):
                 last_sent_sig["url"] = None
                 return res.get("message", f"Clicked link #{nth}.")
 
-    # 4. Play / Pause & Close Tab
+    # 7. 2-Step Search + Auto-open Nth website/video
+    if "search" in cmd:
+        nth = parse_ordinal(cmd)
+        wants_vid = any(w in cmd for w in ("video", "reel", "short", "song", "gaana"))
+        wants_web = any(w in cmd for w in ("website", "link", "result", "site"))
+        if nth and (wants_vid or wants_web) and active_ws is not None:
+            trimmed = re.sub(
+                r"\s+(?:aur|and|then|phir)\s+(?:jo\s+)?(?:first|1st|pehla|pehli|pahla|pahli|second|2nd|dusra|dusri|doosra|doosri|third|3rd|teesra|teesri|fourth|4th)\b.*$",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            q = extract_search_query(trimmed)
+            if q:
+                if "youtube" in cmd or wants_vid:
+                    url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+                    return search_and_open_nth(url, "video", nth, f"Searching YouTube for '{q}' and opening #{nth}...")
+                url = f"https://www.google.com/search?q={quote_plus(q)}"
+                return search_and_open_nth(url, "link", nth, f"Searching Google for '{q}' and opening #{nth}...")
+
+    # 8. Play / Pause & Close Tab
     if cmd in ("pause", "play", "roko", "resume"):
         focus_previous_if_self()
         pyautogui.press("space")
@@ -700,7 +886,7 @@ def try_local_command(text, target_hwnd, target_title):
         pyautogui.hotkey("ctrl", "w")
         return "Closed active tab."
 
-    # 5. Single-step search only
+    # 9. Single-step search only
     if not has_followup and "search" in cmd:
         q = extract_search_query(raw)
         if q:
@@ -717,13 +903,13 @@ def try_local_command(text, target_hwnd, target_title):
     if has_followup:
         return None
 
-    # 6. New tab (includes voice typos like "net app", "tap open", "naya tap")
+    # 10. New tab (includes voice typos like "net app", "tap open", "naya tap")
     new_tab_phrases = ("new tab", "naya tab", "naye tab", "net app", "net tab", "new tap", "naya tap", "tab open", "tap open")
     if cmd in new_tab_phrases or (any(p in cmd for p in new_tab_phrases) and open_verb):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
 
-    # 7. Apps & Sites
+    # 11. Apps & Sites
     if "youtube" in cmd and open_verb:
         webbrowser.open("https://www.youtube.com")
         return "Opened YouTube."
@@ -772,7 +958,6 @@ def capture_screen_map(text, target_hwnd, target_title):
     wants_ui = any(w in text.lower() for w in UI_HINT_WORDS)
 
     if is_chrome_target(target_title) and active_ws is not None:
-        # Never scan Gemini web chat itself
         if "google gem" in t_low or "gemini - google" in t_low:
             return ""
         force_full = (
@@ -898,7 +1083,7 @@ def execute_ai_result(data, user_label):
         return
 
     if kind == "ps" and data.get("cmd"):
-        ps_cmd = data["cmd"].strip()
+        ps_cmd = str(data["cmd"]).replace("@D@", "$").replace("@P@", "|").strip()
         log(f"[PLAN] {ps_cmd}")
         if say:
             log(f"[BOT] {say}")
@@ -1035,6 +1220,7 @@ def run_command(event=None):
     threading.Thread(target=process_text, args=(text,), daemon=True).start()
 
 def on_close():
+    stop_auto_scroll()
     if active_ws is not None and mic_is_on:
         try:
             send_ws_json({"type": "mic_control", "action": "stop"})
@@ -1044,7 +1230,7 @@ def on_close():
 
 # --- Floating UI ---
 root = tk.Tk()
-root.title("Hybrid System Agent v2.1")
+root.title("Hybrid System Agent v2.2")
 root.geometry("460x400")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
@@ -1055,7 +1241,7 @@ status_label.pack(fill="x", padx=10, pady=(6, 0))
 
 def set_bridge_status(connected):
     if connected:
-        root.after(0, lambda: status_label.config(text="Bridge: Connected (Symbol Vision v2.1)", fg="#4ade80"))
+        root.after(0, lambda: status_label.config(text="Bridge: Connected (Symbol Vision v2.2)", fg="#4ade80"))
     else:
         root.after(0, lambda: status_label.config(text="Bridge: Waiting for Chrome Extension...", fg="#fbbf24"))
 
@@ -1095,7 +1281,8 @@ auto_chk = tk.Checkbutton(
 auto_chk.pack(pady=(0, 8))
 
 threading.Thread(target=track_windows_loop, daemon=True).start()
+threading.Thread(target=auto_scroll_worker, daemon=True).start()
 threading.Thread(target=start_ws_server, daemon=True).start()
-log("Ready! v2.1 (Instant Scroll + Skip Ad + Exact Click Log) ON.")
+log("Ready! v2.2 (Auto-Scroll + LaTeX-safe PS + Claude App) ON.")
 log("Click 'Mic: OFF (Click to Start)' once for hands-free voice.")
 root.mainloop()
