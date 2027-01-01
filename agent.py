@@ -1,5 +1,6 @@
 import base64
 import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -59,22 +60,20 @@ UI_HINT_WORDS = (
     "pehla", "pehli", "dusra", "dusri", "teesra", "teesri", "video", "website",
     "link", "button", "option", "menu", "box", "type", "likh", "fill", "screen",
     "kya", "dekho", "dikh", "read", "padh", "yes", "yash", "no", "ok", "cancel",
-    "save", "confirm", "popup", "tab", "close", "band", "search",
+    "save", "confirm", "popup", "tab", "close", "band", "search", "skip",
 )
 
 BRIDGE_RULES = (
-    "Windows 11 desktop agent. Reply ONLY single-line valid JSON (no markdown): "
-    '{"type":"act","op":"c|dc|rc|h|t|s","id":"<ID>","val":"...","sub":0,"say":"..."} '
-    "(use ONLY IDs from SCREEN map; sub:1=Enter) | "
-    '{"type":"gui","action":"scroll","amount":-600,"say":"..."} | '
-    '{"type":"gui","action":"hotkey","keys":["ctrl","w"],"say":"..."} | '
-    '{"type":"gui","action":"type","text":"...","say":"..."} | '
-    '{"type":"url","url":"https://...","say":"..."} | '
-    '{"type":"ps","cmd":"<safe PowerShell>","say":"..."} | '
-    '{"type":"reply","say":"<short>"}. '
-    "Map: #S=full #D=delta(+=add -=gone >=chg) B=btn L=link I=input V=video D=dropdown C=check M=tab/menu K=icon H=head T=text "
-    "@T/M/B/L/R=zone *=focus ^=on ~=disabled !=popup =***=secret. "
-    "Fix voice typos (e.g. 'Yash'='Yes', 'net app'='new tab')."
+    "Win11 agent. Reply ONLY 1-line JSON (no markdown): "
+    '{"type":"act","op":"c|dc|rc|h|t|s","id":"<ID>","val":"","sub":0,"say":""} | '
+    '{"type":"gui","action":"scroll","amount":-600,"say":""} | '
+    '{"type":"gui","action":"hotkey","keys":["ctrl","w"],"say":""} | '
+    '{"type":"gui","action":"type","text":"","say":""} | '
+    '{"type":"url","url":"https://...","say":""} | '
+    '{"type":"ps","cmd":"<safe PS>","say":""} | '
+    '{"type":"reply","say":""}. '
+    "Use ONLY IDs from SCREEN (#S=full #D=delta B=btn L=link I=input V=video D=drop C=check M=tab K=icon H=head T=text !=popup *=focus =***=secret). "
+    "Fix voice typos ('Yash'='Yes','net app'='new tab','add'='ad')."
 )
 
 # --- WINDOW TRACKER (built-in ctypes, zero extra packages) ---
@@ -90,6 +89,19 @@ def get_foreground_info():
         return hwnd, (buf.value.strip() or "Unknown")
     except Exception:
         return None, "Unknown"
+
+def get_window_center(hwnd):
+    try:
+        rect = wintypes.RECT()
+        if hwnd and ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            cx = (rect.left + rect.right) // 2
+            cy = (rect.top + rect.bottom) // 2
+            if cx > 10 and cy > 10:
+                return cx, cy
+    except Exception:
+        pass
+    sw, sh = pyautogui.size()
+    return sw // 2, sh // 2
 
 def track_windows_loop():
     global last_ext_hwnd, last_ext_title
@@ -108,6 +120,10 @@ def get_target_window():
         return last_ext_hwnd, last_ext_title
     return hwnd, title
 
+def is_chrome_target(title):
+    t_low = (title or "").lower()
+    return "google chrome" in t_low and "hybrid continuous mic" not in t_low
+
 def bring_to_front(hwnd):
     if not hwnd:
         return
@@ -116,7 +132,7 @@ def bring_to_front(hwnd):
         cur, _ = get_foreground_info()
         if cur != hwnd:
             user32.SetForegroundWindow(hwnd)
-            time.sleep(0.1)
+            time.sleep(0.12)
     except Exception:
         pass
 
@@ -142,7 +158,7 @@ def parse_json_reply(raw):
 def remember(user_msg, assistant_msg):
     chat_history.append(f"User: {user_msg}")
     chat_history.append(f"Assistant: {assistant_msg}")
-    if len(chat_history) > 16:
+    if len(chat_history) > 12:
         del chat_history[:2]
 
 def open_in_edge(url=None):
@@ -195,6 +211,37 @@ def extract_search_query(raw_text):
     if m_en:
         return clean_search_query(m_en.group(1))
     return None
+
+def parse_ordinal(cmd):
+    if re.search(r"\b(first|1st|pehla|pehli|pehle|pahla|pahli)\b", cmd):
+        return 1
+    if re.search(r"\b(second|2nd|dusra|dusri|doosra|doosri)\b", cmd):
+        return 2
+    if re.search(r"\b(third|3rd|teesra|teesri|tisra|tisri)\b", cmd):
+        return 3
+    if re.search(r"\b(fourth|4th|chautha|chauthi)\b", cmd):
+        return 4
+    return None
+
+def scroll_active_window(direction, target_hwnd, target_title):
+    # Chrome tabs: scroll directly inside DOM (works even if mouse sits on agent window!)
+    if is_chrome_target(target_title) and active_ws is not None:
+        delta_y = -550 if direction == "up" else 550
+        res = request_chrome_rpc("chrome_cmd", {"op": "scroll", "deltaY": delta_y}, timeout=2.5)
+        if res.get("ok"):
+            last_sent_sig["count"] = 99  # force fresh #S on next scan
+            return res.get("message", f"Scrolled {direction} (Chrome).")
+    # Fallback for desktop apps (Word, Edge, Explorer, etc.)
+    hwnd = target_hwnd
+    if hwnd:
+        bring_to_front(hwnd)
+    else:
+        focus_previous_if_self()
+        hwnd = get_foreground_info()[0]
+    cx, cy = get_window_center(hwnd)
+    pyautogui.moveTo(cx, cy)
+    pyautogui.scroll(550 if direction == "up" else -550)
+    return f"Scrolled {direction} ({target_title[:24]})."
 
 # --- WINDOWS UI AUTOMATION READER (Symbol Dictionary v1.0, zero pip packages) ---
 def scan_windows_ui(hwnd, title):
@@ -499,7 +546,6 @@ def handle_bridge_message(raw_text):
         with pending_lock:
             user_label = pending_requests.pop(req_id, "[bridge]")
         data = parse_json_reply(msg.get("text", ""))
-        # Run on daemon thread so Confirm Command modal never blocks clicking Yes!
         threading.Thread(target=execute_ai_result, args=(data, user_label), daemon=True).start()
 
         next_cmd = None
@@ -606,36 +652,59 @@ def start_ws_server():
     except Exception as e:
         log(f"[BRIDGE SERVER ERROR] {e}")
 
-# --- LAYER 1: Instant Local Shortcuts (~0.05s, zero Gemini wait) ---
-def try_local_command(text):
+# --- LAYER 1: Instant Local & Extension Shortcuts (~0.05-0.15s, zero Gemini wait) ---
+def try_local_command(text, target_hwnd, target_title):
     raw = text.strip()
     cmd = raw.lower()
     open_verb = any(w in cmd for w in ("open", "khol", "chalao", "start", "launch"))
-    has_followup = any(w in cmd for w in (" and ", " aur ", " then ", " phir ", "first", "second", "pehla", "dusra", "click"))
+    has_followup = any(w in cmd for w in (" and ", " aur ", " then ", " phir "))
 
-    if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
-        focus_previous_if_self()
-        pyautogui.scroll(-600)
-        return "Scrolled down."
-    if any(w in cmd for w in ("scroll up", "upar scroll", "upar karo")):
-        focus_previous_if_self()
-        pyautogui.scroll(600)
-        return "Scrolled up."
+    # 1. Scroll (uses Chrome DOM directly — no mouse cursor issue!)
+    if any(w in cmd for w in ("scroll up", "upar scroll", "upar karo", "thoda upar")):
+        return scroll_active_window("up", target_hwnd, target_title)
+    if any(w in cmd for w in ("scroll", "neeche scroll", "niche scroll", "neeche karo", "niche karo", "thoda niche", "thoda neeche")):
+        return scroll_active_window("down", target_hwnd, target_title)
+
+    # 2. Skip Ad (direct YouTube button click, catches voice typo "add")
+    skip_hit = (
+        cmd in ("skip", "skip it", "ad skip", "add skip", "click skip", "click on skip")
+        or ("skip" in cmd and any(w in cmd for w in ("ad", "add", "click", "this", "karo", "button")))
+        or (any(w in cmd for w in ("ad ", "add ")) and "hata" in cmd)
+    )
+    if skip_hit and is_chrome_target(target_title) and active_ws is not None:
+        res = request_chrome_rpc("chrome_cmd", {"op": "skip_ad"}, timeout=2.5)
+        return f"Skip Ad -> {res.get('message', 'Done.')}"
+
+    # 3. Direct 1st / 2nd / 3rd / 4th video or website click (no search in same line)
+    if not has_followup and "search" not in cmd and is_chrome_target(target_title) and active_ws is not None:
+        nth = parse_ordinal(cmd)
+        if nth:
+            if any(w in cmd for w in ("video", "reel", "short", "song", "gaana")):
+                res = request_chrome_rpc("chrome_cmd", {"op": "click_nth", "kind": "video", "index": nth}, timeout=2.5)
+                last_sent_sig["url"] = None
+                return res.get("message", f"Clicked video #{nth}.")
+            if any(w in cmd for w in ("website", "link", "result", "site")):
+                res = request_chrome_rpc("chrome_cmd", {"op": "click_nth", "kind": "link", "index": nth}, timeout=2.5)
+                last_sent_sig["url"] = None
+                return res.get("message", f"Clicked link #{nth}.")
+
+    # 4. Play / Pause & Close Tab
     if cmd in ("pause", "play", "roko", "resume"):
         focus_previous_if_self()
         pyautogui.press("space")
         return "Toggled play/pause."
-    if any(w in cmd for w in ("close tab", "tab band")):
+    if any(w in cmd for w in ("close tab", "tab band", "tap band", "ye tab band", "is tab ko band")):
         win = focus_previous_if_self()
         if "hybrid continuous mic" in win.lower():
             return "Protected: refused to close Hybrid Continuous Mic tab."
         pyautogui.hotkey("ctrl", "w")
         return "Closed active tab."
 
-    # Single-step search only (multi-step goes to Symbol Map + Gemini)
+    # 5. Single-step search only
     if not has_followup and "search" in cmd:
         q = extract_search_query(raw)
         if q:
+            last_sent_sig["url"] = None
             if "youtube" in cmd:
                 webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(q)}")
                 return f"Searching YouTube for '{q}'."
@@ -648,9 +717,13 @@ def try_local_command(text):
     if has_followup:
         return None
 
-    if cmd in ("new tab", "open new tab") or (any(p in cmd for p in ("new tab", "naya tab")) and open_verb):
+    # 6. New tab (includes voice typos like "net app", "tap open", "naya tap")
+    new_tab_phrases = ("new tab", "naya tab", "naye tab", "net app", "net tab", "new tap", "naya tap", "tab open", "tap open")
+    if cmd in new_tab_phrases or (any(p in cmd for p in new_tab_phrases) and open_verb):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
+
+    # 7. Apps & Sites
     if "youtube" in cmd and open_verb:
         webbrowser.open("https://www.youtube.com")
         return "Opened YouTube."
@@ -697,10 +770,16 @@ def capture_screen_map(text, target_hwnd, target_title):
     global last_scan_source, last_scan_tab_id, last_sent_sig
     t_low = (target_title or "").lower()
     wants_ui = any(w in text.lower() for w in UI_HINT_WORDS)
-    is_chrome = "google chrome" in t_low and "hybrid continuous mic" not in t_low
 
-    if is_chrome and active_ws is not None:
-        force_full = last_sent_sig["count"] >= 3 or last_sent_sig["url"] is None
+    if is_chrome_target(target_title) and active_ws is not None:
+        # Never scan Gemini web chat itself
+        if "google gem" in t_low or "gemini - google" in t_low:
+            return ""
+        force_full = (
+            last_sent_sig["count"] >= 2
+            or last_sent_sig["url"] is None
+            or any(w in text.lower() for w in ("click", "skip", "button", "video", "link", "dekho", "kya"))
+        )
         res = request_chrome_rpc("scan_screen", {"forceFull": force_full}, timeout=2.5)
         if res.get("ok") and res.get("mapText"):
             last_scan_source = "chrome"
@@ -711,6 +790,7 @@ def capture_screen_map(text, target_hwnd, target_title):
             else:
                 last_sent_sig["count"] += 1
             return res["mapText"]
+        return ""
 
     is_popup = any(w in t_low for w in ("confirm", "dialog", "alert", "save as", "warning", "error"))
     if target_hwnd and (wants_ui or is_popup):
@@ -745,12 +825,13 @@ def execute_ai_result(data, user_label):
                 {"tabId": last_scan_tab_id, "action": data},
                 timeout=4.0,
             )
+            detail = res.get("message", aid)
             if res.get("ok"):
-                log(f"[ACT] {say or res.get('message', aid)}")
-                remember(user_label, f"ACT {op} {aid}: {say}")
+                log(f"[ACT] {detail}")
+                remember(user_label, f"ACT {op} {detail}")
             else:
-                log(f"[ACT FAIL] {res.get('message', 'Unknown error')}")
-                remember(user_label, f"ACT failed: {res.get('message', '')}")
+                log(f"[ACT FAIL] {detail}")
+                remember(user_label, f"ACT failed: {detail}")
             return
 
         if last_scan_source == "windows" and aid in win_ui_map:
@@ -776,19 +857,25 @@ def execute_ai_result(data, user_label):
                 if data.get("sub"):
                     pyautogui.press("enter")
             fallback_msg = f"{op} {aid} ({el['label']})"
-            log(f"[ACT] {say or fallback_msg}")
-            remember(user_label, f"ACT {op} {aid}: {say}")
+            log(f"[ACT] {fallback_msg}")
+            remember(user_label, f"ACT {fallback_msg}")
             return
 
         log(f"[ACT FAIL] Element '{aid}' active map mein nahi mila.")
         return
 
     if kind == "gui":
-        win = focus_previous_if_self()
         action = data.get("action", "")
         if action == "scroll":
-            pyautogui.scroll(int(data.get("amount", -600)))
-        elif action == "hotkey" and data.get("keys"):
+            amt = int(data.get("amount", -600))
+            direction = "up" if amt > 0 else "down"
+            hwnd, title = get_target_window()
+            msg = scroll_active_window(direction, hwnd, title)
+            log(f"[GUI] {msg}")
+            remember(user_label, msg)
+            return
+        win = focus_previous_if_self()
+        if action == "hotkey" and data.get("keys"):
             keys_low = [str(k).lower() for k in data["keys"]]
             if "hybrid continuous mic" in win.lower() and keys_low in (["ctrl", "w"], ["ctrl", "k"], ["ctrl", "l"]):
                 log("[PROTECTED] Blocked shortcut on Hybrid Continuous Mic tab.")
@@ -830,7 +917,7 @@ def process_text(text):
     target_hwnd, target_title = get_target_window()
     log(f"> {text}   [Win: {target_title[:32]}]")
 
-    local_result = try_local_command(text)
+    local_result = try_local_command(text, target_hwnd, target_title)
     if local_result:
         log(f"[LOCAL] {local_result}")
         remember(text, local_result)
@@ -859,7 +946,7 @@ def process_text(text):
         first_line = screen_map.split("\n", 1)[0]
         log(f"[MAP] {first_line} ({len(screen_map)} chars)")
 
-    context = "\n".join(chat_history[-6:])
+    context = "\n".join(chat_history[-4:])
     parts = [BRIDGE_RULES, f"WIN: {target_title}"]
     if screen_map:
         parts.append(f"SCREEN:\n{screen_map}")
@@ -957,7 +1044,7 @@ def on_close():
 
 # --- Floating UI ---
 root = tk.Tk()
-root.title("Hybrid System Agent v2.0")
+root.title("Hybrid System Agent v2.1")
 root.geometry("460x400")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
@@ -968,7 +1055,7 @@ status_label.pack(fill="x", padx=10, pady=(6, 0))
 
 def set_bridge_status(connected):
     if connected:
-        root.after(0, lambda: status_label.config(text="Bridge: Connected (Symbol Vision v2.0)", fg="#4ade80"))
+        root.after(0, lambda: status_label.config(text="Bridge: Connected (Symbol Vision v2.1)", fg="#4ade80"))
     else:
         root.after(0, lambda: status_label.config(text="Bridge: Waiting for Chrome Extension...", fg="#fbbf24"))
 
@@ -1009,6 +1096,6 @@ auto_chk.pack(pady=(0, 8))
 
 threading.Thread(target=track_windows_loop, daemon=True).start()
 threading.Thread(target=start_ws_server, daemon=True).start()
-log("Ready! v2.0 Symbol Vision (Chrome + Windows UI) ON.")
+log("Ready! v2.1 (Instant Scroll + Skip Ad + Exact Click Log) ON.")
 log("Click 'Mic: OFF (Click to Start)' once for hands-free voice.")
 root.mainloop()
