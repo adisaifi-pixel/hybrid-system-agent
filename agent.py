@@ -20,13 +20,17 @@ WS_HOST = "127.0.0.1"
 WS_PORT = 8765
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 BRIDGE_WATCHDOG_SEC = 30
-AUTO_RUN_DELAY_MS = 1200  # Wait after text stops changing before auto-running
+AUTO_RUN_DELAY_MS = 1200
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 chat_history = []
 active_ws = None
 ws_send_lock = threading.Lock()
 pending_lock = threading.Lock()
 pending_requests = {}
+
+rpc_lock = threading.Lock()
+rpc_waiters = {}
 
 bridge_lock = threading.Lock()
 bridge_busy = False
@@ -36,41 +40,98 @@ queued_command = None
 auto_run_after_id = None
 mic_is_on = False
 
-BRIDGE_RULES = (
-    "You are a fast Windows 11 desktop agent. Reply ONLY with a single-line valid JSON "
-    "(no markdown, no explanation) using ONE of these formats: "
-    '{"type":"gui","action":"scroll","amount":-600,"say":"..."} | '
-    '{"type":"gui","action":"hotkey","keys":["ctrl","w"],"say":"..."} | '
-    '{"type":"gui","action":"search_active","query":"...","say":"..."} | '
-    '{"type":"gui","action":"type","text":"...","say":"..."} | '
-    '{"type":"gui","action":"click","say":"..."} | '
-    '{"type":"url","url":"https://...","say":"..."} | '
-    '{"type":"ps","cmd":"<safe Windows PowerShell>","say":"..."} | '
-    '{"type":"reply","say":"<short answer>"}'
+# Screen-map tracking (Symbol Dictionary v1.0)
+last_ext_hwnd = None
+last_ext_title = "Unknown"
+last_scan_source = None       # "chrome" | "windows"
+last_scan_tab_id = None
+last_scan_hwnd = None
+win_ui_map = {}               # id -> {cx, cy, label, sym}
+last_sent_sig = {"tabId": None, "url": None, "count": 0}
+
+SENSITIVE_RE = re.compile(
+    r"(password|passwd|otp|one.?time|cvv|cvc|\bpin\b|card.?number|credit.?card|debit.?card)",
+    re.IGNORECASE,
 )
 
-# --- ACTIVE WINDOW DETECTOR (Windows built-in, zero extra packages) ---
-def get_active_window_title():
+UI_HINT_WORDS = (
+    "click", "press", "daba", "select", "first", "second", "third", "last",
+    "pehla", "pehli", "dusra", "dusri", "teesra", "teesri", "video", "website",
+    "link", "button", "option", "menu", "box", "type", "likh", "fill", "screen",
+    "kya", "dekho", "dikh", "read", "padh", "yes", "yash", "no", "ok", "cancel",
+    "save", "confirm", "popup", "tab", "close", "band", "search",
+)
+
+BRIDGE_RULES = (
+    "Windows 11 desktop agent. Reply ONLY single-line valid JSON (no markdown): "
+    '{"type":"act","op":"c|dc|rc|h|t|s","id":"<ID>","val":"...","sub":0,"say":"..."} '
+    "(use ONLY IDs from SCREEN map; sub:1=Enter) | "
+    '{"type":"gui","action":"scroll","amount":-600,"say":"..."} | '
+    '{"type":"gui","action":"hotkey","keys":["ctrl","w"],"say":"..."} | '
+    '{"type":"gui","action":"type","text":"...","say":"..."} | '
+    '{"type":"url","url":"https://...","say":"..."} | '
+    '{"type":"ps","cmd":"<safe PowerShell>","say":"..."} | '
+    '{"type":"reply","say":"<short>"}. '
+    "Map: #S=full #D=delta(+=add -=gone >=chg) B=btn L=link I=input V=video D=dropdown C=check M=tab/menu K=icon H=head T=text "
+    "@T/M/B/L/R=zone *=focus ^=on ~=disabled !=popup =***=secret. "
+    "Fix voice typos (e.g. 'Yash'='Yes', 'net app'='new tab')."
+)
+
+# --- WINDOW TRACKER (built-in ctypes, zero extra packages) ---
+def get_foreground_info():
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.GetForegroundWindow()
         length = user32.GetWindowTextLengthW(hwnd)
-        if length == 0:
-            return "Unknown"
+        if not hwnd or length == 0:
+            return hwnd, "Unknown"
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
-        return buf.value.strip() or "Unknown"
+        return hwnd, (buf.value.strip() or "Unknown")
     except Exception:
-        return "Unknown"
+        return None, "Unknown"
+
+def track_windows_loop():
+    global last_ext_hwnd, last_ext_title
+    while True:
+        hwnd, title = get_foreground_info()
+        if hwnd and title and title != "Unknown" and "Hybrid System Agent" not in title:
+            last_ext_hwnd = hwnd
+            last_ext_title = title
+        time.sleep(0.25)
+
+def get_target_window():
+    hwnd, title = get_foreground_info()
+    if title and "Hybrid System Agent" not in title and title != "Unknown":
+        return hwnd, title
+    if last_ext_hwnd:
+        return last_ext_hwnd, last_ext_title
+    return hwnd, title
+
+def bring_to_front(hwnd):
+    if not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        cur, _ = get_foreground_info()
+        if cur != hwnd:
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.1)
+    except Exception:
+        pass
 
 def focus_previous_if_self():
-    title = get_active_window_title()
+    hwnd, title = get_foreground_info()
     if "Hybrid System Agent" in title:
+        if last_ext_hwnd:
+            bring_to_front(last_ext_hwnd)
+            return last_ext_title
         pyautogui.hotkey("alt", "tab")
         time.sleep(0.18)
-        return get_active_window_title()
+        return get_foreground_info()[1]
     return title
 
+# --- HELPERS ---
 def parse_json_reply(raw):
     raw = re.sub(r"^```[a-zA-Z]*\n?|```$", "", raw.strip()).strip()
     try:
@@ -81,7 +142,7 @@ def parse_json_reply(raw):
 def remember(user_msg, assistant_msg):
     chat_history.append(f"User: {user_msg}")
     chat_history.append(f"Assistant: {assistant_msg}")
-    if len(chat_history) > 20:
+    if len(chat_history) > 16:
         del chat_history[:2]
 
 def open_in_edge(url=None):
@@ -93,44 +154,193 @@ def open_in_edge(url=None):
         if os.path.exists(exe):
             subprocess.Popen([exe, url] if url else [exe])
             return
-    if url:
-        subprocess.Popen(["cmd", "/c", "start", "", "msedge", url])
-    else:
-        subprocess.Popen(["cmd", "/c", "start", "", "msedge"])
+    subprocess.Popen(["cmd", "/c", "start", "", "msedge"] + ([url] if url else []))
+
+def clean_search_query(q):
+    if not q:
+        return None
+    q = re.sub(r"\s+", " ", q).strip()
+    q = re.sub(
+        r"\s+(?:on\s+youtube|in\s+youtube|on\s+edge|in\s+edge|on\s+google|karo|karun|kar|kardo)$",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    ).strip()
+    low = q.lower()
+    if not q or low in ("karo", "karun", "kar", "kardo", "ab", "is per", "is par", "isme", "usme"):
+        return None
+    if low.startswith(("karo ", "karun ", "is per", "is par")):
+        return None
+    return q
 
 def extract_search_query(raw_text):
     text = raw_text.strip()
     m_hi = re.search(
-        r"\b(?:usmein|usme|ismein|isme|mein|me|par|pe)\s+(.+?)\s+search(?:\s+karo|\s+karun|\s+karna|\s+kar)?\s*$",
+        r"\b(?:usmein|usme|ismein|isme|mein|me|par|pe)\s+(.+?)\s+search(?:\s+karo|\s+karun|\s+kardo|\s+kar)?\s*$",
         text,
         re.IGNORECASE,
     )
     if m_hi:
-        q = m_hi.group(1).strip()
-        if q:
-            return q
-    m = re.search(r"\bsearch(?:\s+for)?\s+(.+)$", text, re.IGNORECASE)
-    if m:
-        q = m.group(1).strip()
+        return clean_search_query(m_hi.group(1))
+    m_pre = re.search(r"^(.+?)\s+search\s+(?:karo|karun|kardo|kar)\s*$", text, re.IGNORECASE)
+    if m_pre:
         q = re.sub(
-            r"\s+(?:on\s+youtube|in\s+youtube|on\s+edge|in\s+edge|on\s+google|on\s+search\s+(?:bar|window)|karo|karun)$",
+            r"^(?:(?:ek\s+)?(?:naya|new)\s+tab\s+(?:kholo|khol|open)(?:\s+(?:aur|and))?\s*|google\s+(?:par|pe|mein|me)\s+|youtube\s+(?:par|pe|mein|me)\s+)",
             "",
-            q,
+            m_pre.group(1).strip(),
             flags=re.IGNORECASE,
         ).strip()
-        if q:
-            return q
-    m_tail = re.search(r"^(.+?)\s+search\s+(?:karo|karun|kar)\s*$", text, re.IGNORECASE)
-    if m_tail:
-        q = m_tail.group(1).strip()
-        q = re.sub(
-            r"^(?:(?:ek\s+)?(?:naya|new)\s+(?:tab|type|page)\s+(?:kholo|khol|open)(?:\s+(?:aur|and))?\s*|google\s+(?:par|pe|mein|me)\s+|youtube\s+(?:par|pe|mein|me)\s+)",
-            "",
-            q,
-            flags=re.IGNORECASE,
-        ).strip()
-        return q or None
+        return clean_search_query(q)
+    m_en = re.search(r"\bsearch(?:\s+for)?\s+(.+)$", text, re.IGNORECASE)
+    if m_en:
+        return clean_search_query(m_en.group(1))
     return None
+
+# --- WINDOWS UI AUTOMATION READER (Symbol Dictionary v1.0, zero pip packages) ---
+def scan_windows_ui(hwnd, title):
+    global win_ui_map, last_scan_hwnd
+    if not hwnd:
+        return None
+    ps_script = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$win = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new({int(hwnd)}))
+if (-not $win) {{ exit 0 }}
+$wr = $win.Current.BoundingRectangle
+if ([double]::IsInfinity($wr.Width) -or [double]::IsInfinity($wr.Height) -or $wr.Width -le 0 -or $wr.Height -le 0) {{ exit 0 }}
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$q = New-Object System.Collections.Generic.Queue[System.Windows.Automation.AutomationElement]
+$q.Enqueue($win)
+$visited = 0
+$items = @()
+while ($q.Count -gt 0 -and $visited -lt 220 -and $items.Count -lt 60) {{
+  $el = $q.Dequeue()
+  $visited++
+  if (-not $el) {{ continue }}
+  $c = $el.Current
+  if ($c.IsOffscreen) {{ continue }}
+  $ct = $c.ControlType.ProgrammaticName
+  $r = $c.BoundingRectangle
+  if ($el -ne $win -and $r.Width -ge 6 -and $r.Height -ge 6) {{
+    $sym = switch ($ct) {{
+      'ControlType.Button' {{ 'B' }}
+      'ControlType.Hyperlink' {{ 'L' }}
+      'ControlType.Edit' {{ 'I' }}
+      'ControlType.Document' {{ 'I' }}
+      'ControlType.ComboBox' {{ 'D' }}
+      'ControlType.CheckBox' {{ 'C' }}
+      'ControlType.RadioButton' {{ 'C' }}
+      'ControlType.TabItem' {{ 'M' }}
+      'ControlType.MenuItem' {{ 'M' }}
+      'ControlType.Text' {{ 'T' }}
+      default {{ '' }}
+    }}
+    if ($sym -ne '') {{
+      $val = ''
+      $sec = [bool]$c.IsPassword
+      if (-not $sec -and ($sym -eq 'I' -or $sym -eq 'D')) {{
+        try {{
+          $vp = $null
+          if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
+            $val = [string]$vp.Current.Value
+          }}
+        }} catch {{}}
+      }}
+      $items += [PSCustomObject]@{{
+        t = $sym
+        n = [string]$c.Name
+        a = [string]$c.AutomationId
+        v = $val
+        sec = $sec
+        en = [bool]$c.IsEnabled
+        foc = [bool]$c.HasKeyboardFocus
+        x = [int]($r.Left + $r.Width / 2)
+        y = [int]($r.Top + $r.Height / 2)
+        rx = [double](($r.Left + $r.Width / 2 - $wr.Left) / $wr.Width)
+        ry = [double](($r.Top + $r.Height / 2 - $wr.Top) / $wr.Height)
+      }}
+    }}
+  }}
+  try {{
+    $child = $walker.GetFirstChild($el)
+    $cc = 0
+    while ($child -and $cc -lt 40) {{
+      $q.Enqueue($child)
+      $child = $walker.GetNextSibling($child)
+      $cc++
+    }}
+  }} catch {{}}
+}}
+$items | ConvertTo-Json -Compress -Depth 2
+"""
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        raw = (res.stdout or "").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        if not data:
+            return None
+    except Exception:
+        return None
+
+    new_map = {}
+    lines = [f"#S win:{title[:32]} | 0%"]
+    nxt = 1
+    ctx_count = 0
+    is_popup = any(w in title.lower() for w in ("confirm", "dialog", "alert", "save as", "warning", "error"))
+    for it in data:
+        sym = it.get("t", "")
+        name = re.sub(r"\s+", " ", (it.get("n") or it.get("a") or "")).replace('"', "'").strip()
+        if len(name) > 40:
+            name = name[:38].strip() + ".."
+        if not name and sym not in ("I", "B"):
+            continue
+        rx = float(it.get("rx", 0.5))
+        ry = float(it.get("ry", 0.5))
+        row = "T" if ry < 0.25 else ("B" if ry > 0.75 else "M")
+        col = "L" if rx < 0.28 else ("R" if rx > 0.72 else "")
+        zone = row + col
+        pop_flag = "!" if is_popup else ""
+
+        if sym == "T":
+            if ctx_count >= 5 or len(name) < 2:
+                continue
+            ctx_count += 1
+            lines.append(f'[T@{zone}{pop_flag}] "{name}"')
+            continue
+
+        if nxt > 35:
+            continue
+        eid = f"{sym}{nxt}"
+        nxt += 1
+        flags = ("*" if it.get("foc") else "") + ("" if it.get("en", True) else "~") + pop_flag
+        val_part = ""
+        if it.get("sec") or SENSITIVE_RE.search(name):
+            val_part = " =***"
+        elif it.get("v"):
+            v = re.sub(r"\s+", " ", str(it["v"])).replace('"', "'").strip()[:30]
+            val_part = f' ="{v}"'
+        lbl = f' "{name or "icon?"}"'
+        lines.append(f"[{eid}@{zone}{flags}]{lbl}{val_part}")
+        new_map[eid] = {"cx": int(it.get("x", 0)), "cy": int(it.get("y", 0)), "label": name, "sym": sym}
+
+    if len(lines) <= 1:
+        return None
+    win_ui_map = new_map
+    last_scan_hwnd = hwnd
+    return "\n".join(lines)
 
 # --- PURE-PYTHON LOCALHOST WEBSOCKET SERVER (RFC 6455) ---
 def recv_exact(conn, n):
@@ -167,6 +377,26 @@ def send_ws_json(obj):
         return False
     data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     return send_ws_frame(active_ws, 0x1, data)
+
+def request_chrome_rpc(msg_type, payload, timeout=2.5):
+    if active_ws is None:
+        return {"ok": False, "reason": "disconnected"}
+    rpc_id = str(uuid.uuid4())
+    ev = threading.Event()
+    slot = {"event": ev, "data": None}
+    with rpc_lock:
+        rpc_waiters[rpc_id] = slot
+    body = {"type": msg_type, "id": rpc_id}
+    body.update(payload)
+    if not send_ws_json(body):
+        with rpc_lock:
+            rpc_waiters.pop(rpc_id, None)
+        return {"ok": False, "reason": "send_failed"}
+    if not ev.wait(timeout):
+        with rpc_lock:
+            rpc_waiters.pop(rpc_id, None)
+        return {"ok": False, "reason": "timeout"}
+    return slot["data"] or {"ok": False, "reason": "empty"}
 
 def read_ws_frame(conn):
     hdr = recv_exact(conn, 2)
@@ -247,6 +477,14 @@ def handle_bridge_message(raw_text):
     if mtype == "ping":
         send_ws_json({"type": "pong"})
         return
+    if mtype in ("screen_map", "action_result"):
+        rpc_id = msg.get("id", "")
+        with rpc_lock:
+            slot = rpc_waiters.pop(rpc_id, None)
+        if slot:
+            slot["data"] = msg
+            slot["event"].set()
+        return
     if mtype == "mic_status":
         set_mic_status(msg.get("state", "off"), msg.get("message", ""))
         return
@@ -260,7 +498,8 @@ def handle_bridge_message(raw_text):
         with pending_lock:
             user_label = pending_requests.pop(req_id, "[bridge]")
         data = parse_json_reply(msg.get("text", ""))
-        root.after(0, lambda d=data, lbl=user_label: execute_ai_result(d, lbl))
+        # Run on daemon thread so Confirm Command modal never blocks clicking Yes!
+        threading.Thread(target=execute_ai_result, args=(data, user_label), daemon=True).start()
 
         next_cmd = None
         with bridge_lock:
@@ -290,6 +529,14 @@ def handle_bridge_message(raw_text):
                     queued_command = None
         if next_cmd:
             schedule_queued_command(next_cmd, 0.5)
+
+def wake_all_rpcs(reason="disconnected"):
+    with rpc_lock:
+        items = list(rpc_waiters.values())
+        rpc_waiters.clear()
+    for slot in items:
+        slot["data"] = {"ok": False, "reason": reason}
+        slot["event"].set()
 
 def handle_ws_client(conn):
     global active_ws, bridge_busy, active_req_id, queued_command
@@ -332,6 +579,7 @@ def handle_ws_client(conn):
     finally:
         if active_ws is conn:
             active_ws = None
+            wake_all_rpcs("disconnected")
             with bridge_lock:
                 bridge_busy = False
                 active_req_id = None
@@ -357,11 +605,12 @@ def start_ws_server():
     except Exception as e:
         log(f"[BRIDGE SERVER ERROR] {e}")
 
-# --- LAYER 1: Instant Local Shortcuts (0 API, ~0.05s) ---
-def try_local_command(text, active_title):
+# --- LAYER 1: Instant Local Shortcuts (~0.05s, zero Gemini wait) ---
+def try_local_command(text):
     raw = text.strip()
     cmd = raw.lower()
     open_verb = any(w in cmd for w in ("open", "khol", "chalao", "start", "launch"))
+    has_followup = any(w in cmd for w in (" and ", " aur ", " then ", " phir ", "first", "second", "pehla", "dusra", "click"))
 
     if any(w in cmd for w in ("scroll down", "neeche scroll", "niche scroll", "neeche karo", "niche karo")):
         focus_previous_if_self()
@@ -381,53 +630,24 @@ def try_local_command(text, active_title):
             return "Protected: refused to close Hybrid Continuous Mic tab."
         pyautogui.hotkey("ctrl", "w")
         return "Closed active tab."
-    if cmd in ("click", "left click"):
-        focus_previous_if_self()
-        pyautogui.click()
-        return "Clicked at mouse position."
-    if cmd == "double click":
-        focus_previous_if_self()
-        pyautogui.doubleClick()
-        return "Double-clicked."
-    if cmd == "right click":
-        focus_previous_if_self()
-        pyautogui.rightClick()
-        return "Right-clicked."
 
-    # Always open a fresh tab for search (protects mic & Gemini tabs)
-    if "youtube" in cmd and "search" in cmd:
+    # Single-step search only (multi-step goes to Symbol Map + Gemini)
+    if not has_followup and "search" in cmd:
         q = extract_search_query(raw)
         if q:
-            webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(q)}")
-            return f"Searching YouTube for '{q}'."
-    if "edge" in cmd and "search" in cmd:
-        q = extract_search_query(raw)
-        if q:
-            open_in_edge(f"https://www.google.com/search?q={quote_plus(q)}")
-            return f"Searching '{q}' in Microsoft Edge."
-    if any(k in cmd for k in ("new tab", "naya tab", "naya type", "nayatab", "google")) and "search" in cmd:
-        q = extract_search_query(raw)
-        if q:
+            if "youtube" in cmd:
+                webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(q)}")
+                return f"Searching YouTube for '{q}'."
+            if "edge" in cmd:
+                open_in_edge(f"https://www.google.com/search?q={quote_plus(q)}")
+                return f"Searching '{q}' in Microsoft Edge."
             webbrowser.open(f"https://www.google.com/search?q={quote_plus(q)}")
             return f"Searching Google for '{q}'."
 
-    if cmd.startswith("search ") or "search karo" in cmd or "search karun" in cmd:
-        query = extract_search_query(raw)
-        if query:
-            win = focus_previous_if_self()
-            if "youtube" in win.lower():
-                pyautogui.press("/")
-                time.sleep(0.15)
-                pyautogui.write(query, interval=0.02)
-                pyautogui.press("enter")
-                return f"Searched '{query}' on YouTube ({win})."
-            webbrowser.open(f"https://www.google.com/search?q={quote_plus(query)}")
-            return f"Opened new search tab for '{query}'."
-
-    if any(sep in cmd for sep in (" and ", " aur ", " then ", " phir ")):
+    if has_followup:
         return None
 
-    if cmd == "new tab" or (any(p in cmd for p in ("new tab", "naya tab", "naya type")) and open_verb):
+    if cmd in ("new tab", "open new tab") or (any(p in cmd for p in ("new tab", "naya tab")) and open_verb):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
     if "youtube" in cmd and open_verb:
@@ -471,10 +691,95 @@ def try_local_command(text, active_title):
         return "Locked the screen."
     return None
 
-# --- ACTION EXECUTOR ---
+# --- SCREEN CAPTURE (Chrome Symbol Map -> Windows UI fallback) ---
+def capture_screen_map(text, target_hwnd, target_title):
+    global last_scan_source, last_scan_tab_id, last_sent_sig
+    t_low = (target_title or "").lower()
+    wants_ui = any(w in text.lower() for w in UI_HINT_WORDS)
+    is_chrome = "google chrome" in t_low and "hybrid continuous mic" not in t_low
+
+    if is_chrome and active_ws is not None:
+        force_full = last_sent_sig["count"] >= 3 or last_sent_sig["url"] is None
+        res = request_chrome_rpc("scan_screen", {"forceFull": force_full}, timeout=2.5)
+        if res.get("ok") and res.get("mapText"):
+            last_scan_source = "chrome"
+            last_scan_tab_id = res.get("tabId")
+            url = res.get("url", "")
+            if not res.get("isDelta") or url != last_sent_sig["url"] or last_scan_tab_id != last_sent_sig["tabId"]:
+                last_sent_sig = {"tabId": last_scan_tab_id, "url": url, "count": 0}
+            else:
+                last_sent_sig["count"] += 1
+            return res["mapText"]
+
+    is_popup = any(w in t_low for w in ("confirm", "dialog", "alert", "save as", "warning", "error"))
+    if target_hwnd and (wants_ui or is_popup):
+        wmap = scan_windows_ui(target_hwnd, target_title)
+        if wmap:
+            last_scan_source = "windows"
+            last_scan_tab_id = None
+            return wmap
+    return ""
+
+# --- ACTION EXECUTOR (Thread-safe for modal Confirm Command clicks) ---
+def ask_and_run_ps(ps_cmd, user_label):
+    if messagebox.askyesno("Confirm Command", f"Run this PowerShell command?\n\n{ps_cmd}"):
+        subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd])
+        log("[DONE] Executed.")
+        remember(user_label, f"Executed PowerShell: {ps_cmd}")
+    else:
+        log("[SKIPPED] Cancelled.")
+        remember(user_label, f"User cancelled PowerShell: {ps_cmd}")
+
 def execute_ai_result(data, user_label):
     kind = data.get("type", "reply")
     say = data.get("say", "")
+
+    if kind == "act" and data.get("id"):
+        aid = str(data["id"]).strip()
+        op = str(data.get("op", "c")).lower()
+
+        if last_scan_source == "chrome" and last_scan_tab_id is not None:
+            res = request_chrome_rpc(
+                "exec_action",
+                {"tabId": last_scan_tab_id, "action": data},
+                timeout=4.0,
+            )
+            if res.get("ok"):
+                log(f"[ACT] {say or res.get('message', aid)}")
+                remember(user_label, f"ACT {op} {aid}: {say}")
+            else:
+                log(f"[ACT FAIL] {res.get('message', 'Unknown error')}")
+                remember(user_label, f"ACT failed: {res.get('message', '')}")
+            return
+
+        if last_scan_source == "windows" and aid in win_ui_map:
+            el = win_ui_map[aid]
+            cx, cy = el["cx"], el["cy"]
+            if cx <= 2 or cy <= 2:
+                log(f"[ACT FAIL] Invalid coords for {aid}.")
+                return
+            bring_to_front(last_scan_hwnd)
+            if op == "c":
+                pyautogui.click(cx, cy)
+            elif op == "dc":
+                pyautogui.doubleClick(cx, cy)
+            elif op == "rc":
+                pyautogui.rightClick(cx, cy)
+            elif op == "h":
+                pyautogui.moveTo(cx, cy)
+            elif op == "t":
+                pyautogui.click(cx, cy)
+                time.sleep(0.08)
+                pyautogui.hotkey("ctrl", "a")
+                pyautogui.write(str(data.get("val", "")), interval=0.02)
+                if data.get("sub"):
+                    pyautogui.press("enter")
+            log(f"[ACT] {say or f'{op} {aid} ({el[\"label\"]})'}")
+            remember(user_label, f"ACT {op} {aid}: {say}")
+            return
+
+        log(f"[ACT FAIL] Element '{aid}' active map mein nahi mila.")
+        return
 
     if kind == "gui":
         win = focus_previous_if_self()
@@ -491,19 +796,13 @@ def execute_ai_result(data, user_label):
             pyautogui.click()
         elif action == "type" and data.get("text"):
             pyautogui.write(str(data["text"]), interval=0.02)
-        elif action == "search_active" and data.get("query"):
-            if "youtube" in win.lower():
-                pyautogui.press("/")
-                time.sleep(0.15)
-                pyautogui.write(data["query"], interval=0.02)
-                pyautogui.press("enter")
-            else:
-                webbrowser.open(f"https://www.google.com/search?q={quote_plus(data['query'])}")
         log(f"[GUI] {say or action}")
-        remember(user_label, f"GUI action: {action} {say}")
+        remember(user_label, f"GUI {action}: {say}")
         return
 
     if kind == "url" and data.get("url"):
+        last_sent_sig["url"] = None
+        last_sent_sig["count"] = 0
         webbrowser.open(data["url"])
         log(f"[OPEN] {say or data['url']}")
         remember(user_label, f"Opened URL {data['url']}")
@@ -514,28 +813,22 @@ def execute_ai_result(data, user_label):
         log(f"[PLAN] {ps_cmd}")
         if say:
             log(f"[BOT] {say}")
-        if messagebox.askyesno("Confirm Command", f"Run this PowerShell command?\n\n{ps_cmd}"):
-            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd])
-            log("[DONE] Executed.")
-            remember(user_label, f"Executed PowerShell: {ps_cmd}")
-        else:
-            log("[SKIPPED] Cancelled.")
-            remember(user_label, f"User cancelled PowerShell: {ps_cmd}")
+        root.after(0, lambda c=ps_cmd, lbl=user_label: ask_and_run_ps(c, lbl))
         return
 
     log(f"[BOT] {say}")
     remember(user_label, say)
 
-# --- ROUTER: Local First -> 1-Slot Queue -> Chrome Web Chat Bridge ---
+# --- ROUTER: Local -> Symbol Map -> Gemini Web Bridge ---
 def process_text(text):
     global bridge_busy, bridge_busy_since, active_req_id, queued_command
     text = text.strip()
     if not text:
         return
-    active_title = get_active_window_title()
-    log(f"> {text}   [Window: {active_title[:35]}]")
+    target_hwnd, target_title = get_target_window()
+    log(f"> {text}   [Win: {target_title[:32]}]")
 
-    local_result = try_local_command(text, active_title)
+    local_result = try_local_command(text)
     if local_result:
         log(f"[LOCAL] {local_result}")
         remember(text, local_result)
@@ -550,19 +843,29 @@ def process_text(text):
             log("[BRIDGE] Watchdog reset (no reply within 30s).")
             bridge_busy = False
             active_req_id = None
-
         if bridge_busy:
             queued_command = text
-            log(f"[QUEUE] Busy — next command saved: {text}")
+            log(f"[QUEUE] Busy — saved next: {text}")
             return
-
         req_id = str(uuid.uuid4())
         bridge_busy = True
         bridge_busy_since = time.time()
         active_req_id = req_id
 
+    screen_map = capture_screen_map(text, target_hwnd, target_title)
+    if screen_map:
+        first_line = screen_map.split("\n", 1)[0]
+        log(f"[MAP] {first_line} ({len(screen_map)} chars)")
+
     context = "\n".join(chat_history[-6:])
-    prompt = f"{BRIDGE_RULES}\nActive Window: {active_title}\nRecent:\n{context}\nUser: {text}"
+    parts = [BRIDGE_RULES, f"WIN: {target_title}"]
+    if screen_map:
+        parts.append(f"SCREEN:\n{screen_map}")
+    if context:
+        parts.append(f"Recent:\n{context}")
+    parts.append(f"User: {text}")
+    prompt = "\n".join(parts)
+
     with pending_lock:
         pending_requests[req_id] = text
 
@@ -630,9 +933,7 @@ def auto_submit_if_ready():
 def on_entry_change(*_args):
     global auto_run_after_id
     cancel_auto_run()
-    if not auto_run_var.get():
-        return
-    if not entry_var.get().strip():
+    if not auto_run_var.get() or not entry_var.get().strip():
         return
     auto_run_after_id = root.after(AUTO_RUN_DELAY_MS, auto_submit_if_ready)
 
@@ -654,7 +955,7 @@ def on_close():
 
 # --- Floating UI ---
 root = tk.Tk()
-root.title("Hybrid System Agent")
+root.title("Hybrid System Agent v2.0")
 root.geometry("460x400")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
@@ -665,7 +966,7 @@ status_label.pack(fill="x", padx=10, pady=(6, 0))
 
 def set_bridge_status(connected):
     if connected:
-        root.after(0, lambda: status_label.config(text="Bridge: Connected (Gemini Web)", fg="#4ade80"))
+        root.after(0, lambda: status_label.config(text="Bridge: Connected (Symbol Vision v2.0)", fg="#4ade80"))
     else:
         root.after(0, lambda: status_label.config(text="Bridge: Waiting for Chrome Extension...", fg="#fbbf24"))
 
@@ -704,6 +1005,8 @@ auto_chk = tk.Checkbutton(
 )
 auto_chk.pack(pady=(0, 8))
 
+threading.Thread(target=track_windows_loop, daemon=True).start()
 threading.Thread(target=start_ws_server, daemon=True).start()
-log("Ready! Click 'Mic: OFF (Click to Start)' once for hands-free voice.")
+log("Ready! v2.0 Symbol Vision (Chrome + Windows UI) ON.")
+log("Click 'Mic: OFF (Click to Start)' once for hands-free voice.")
 root.mainloop()
