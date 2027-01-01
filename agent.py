@@ -332,7 +332,8 @@ $items | ConvertTo-Json -Compress -Depth 2
         elif it.get("v"):
             v = re.sub(r"\s+", " ", str(it["v"])).replace('"', "'").strip()[:30]
             val_part = f' ="{v}"'
-        lbl = f' "{name or "icon?"}"'
+        display_name = name or "icon?"
+        lbl = f' "{display_name}"'
         lines.append(f"[{eid}@{zone}{flags}]{lbl}{val_part}")
         new_map[eid] = {"cx": int(it.get("x", 0)), "cy": int(it.get("y", 0)), "label": name, "sym": sym}
 
@@ -774,7 +775,8 @@ def execute_ai_result(data, user_label):
                 pyautogui.write(str(data.get("val", "")), interval=0.02)
                 if data.get("sub"):
                     pyautogui.press("enter")
-            log(f"[ACT] {say or f'{op} {aid} ({el[\"label\"]})'}")
+            fallback_msg = f"{op} {aid} ({el['label']})"
+            log(f"[ACT] {say or fallback_msg}")
             remember(user_label, f"ACT {op} {aid}: {say}")
             return
 
