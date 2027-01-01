@@ -820,9 +820,18 @@ def try_local_command(text, target_hwnd, target_title):
         res = request_chrome_rpc("chrome_cmd", {"op": "skip_ad"}, timeout=2.5)
         return f"Skip Ad -> {res.get('message', 'Done.')}"
 
-    # 5. Minimize / Home Screen / Desktop & Claude Desktop App (never opens claude.ai)
+        # 5. Minimize / Home Screen / Desktop & Claude Desktop App (never opens claude.ai)
+    has_file_op = any(
+        w in cmd for w in (
+            "folder", "file", "bnao", "banao", "bana", "create", "make",
+            "delete", "move", "copy", "rename", "likh", "write", "txt", "notes", "note"
+        )
+    )
     wants_minimize = any(w in cmd for w in ("minimize", "minimise"))
-    wants_desktop = any(p in cmd for p in ("home screen", "show desktop", "desktop par", "desktop pe"))
+    wants_desktop = (not has_file_op) and bool(re.search(
+        r"\b(home\s*screen|show\s+desktop|desktop\s+dikhao|go\s+to\s+desktop|desktop\s+(?:par|pe|per)\s+(?:jao|ja|aao|aa|chalo|chal|chale))\b",
+        cmd,
+    ))
     wants_claude = bool(re.search(r"\b(claude|claud|cloud|klod)\b", cmd))
 
     if wants_claude and any(w in cmd for w in ("open", "khol", "chalao", "start", "launch", "app", "application", "click")):
