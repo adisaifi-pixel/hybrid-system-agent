@@ -34,6 +34,7 @@ bridge_busy_since = 0.0
 active_req_id = None
 queued_command = None
 auto_run_after_id = None
+mic_is_on = False
 
 BRIDGE_RULES = (
     "You are a fast Windows 11 desktop agent. Reply ONLY with a single-line valid JSON "
@@ -98,23 +99,37 @@ def open_in_edge(url=None):
         subprocess.Popen(["cmd", "/c", "start", "", "msedge"])
 
 def extract_search_query(raw_text):
-    m = re.search(r"\bsearch(?:\s+for)?\s+(.+)$", raw_text, re.IGNORECASE)
+    text = raw_text.strip()
+    m_hi = re.search(
+        r"\b(?:usmein|usme|ismein|isme|mein|me|par|pe)\s+(.+?)\s+search(?:\s+karo|\s+karun|\s+karna|\s+kar)?\s*$",
+        text,
+        re.IGNORECASE,
+    )
+    if m_hi:
+        q = m_hi.group(1).strip()
+        if q:
+            return q
+    m = re.search(r"\bsearch(?:\s+for)?\s+(.+)$", text, re.IGNORECASE)
     if m:
         q = m.group(1).strip()
         q = re.sub(
-            r"\s+(?:on\s+youtube|in\s+youtube|on\s+edge|in\s+edge|on\s+google|on\s+search\s+(?:bar|window)|karo)$",
+            r"\s+(?:on\s+youtube|in\s+youtube|on\s+edge|in\s+edge|on\s+google|on\s+search\s+(?:bar|window)|karo|karun)$",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip()
+        if q:
+            return q
+    m_tail = re.search(r"^(.+?)\s+search\s+(?:karo|karun|kar)\s*$", text, re.IGNORECASE)
+    if m_tail:
+        q = m_tail.group(1).strip()
+        q = re.sub(
+            r"^(?:(?:ek\s+)?(?:naya|new)\s+(?:tab|type|page)\s+(?:kholo|khol|open)(?:\s+(?:aur|and))?\s*|google\s+(?:par|pe|mein|me)\s+|youtube\s+(?:par|pe|mein|me)\s+)",
             "",
             q,
             flags=re.IGNORECASE,
         ).strip()
         return q or None
-    m2 = re.search(
-        r"\b(?:youtube|google|edge)\s+(?:par|pe|mein|me)\s+(.+?)\s+search(?:\s+karo)?$",
-        raw_text,
-        re.IGNORECASE,
-    )
-    if m2:
-        return m2.group(1).strip() or None
     return None
 
 # --- PURE-PYTHON LOCALHOST WEBSOCKET SERVER (RFC 6455) ---
@@ -232,6 +247,9 @@ def handle_bridge_message(raw_text):
     if mtype == "ping":
         send_ws_json({"type": "pong"})
         return
+    if mtype == "mic_status":
+        set_mic_status(msg.get("state", "off"), msg.get("message", ""))
+        return
     if mtype == "voice_command":
         text = (msg.get("text") or "").strip()
         if text:
@@ -319,6 +337,7 @@ def handle_ws_client(conn):
                 active_req_id = None
                 queued_command = None
             set_bridge_status(False)
+            set_mic_status("off")
             log("[BRIDGE] Disconnected. Waiting for Chrome Extension...")
         try:
             conn.close()
@@ -357,7 +376,9 @@ def try_local_command(text, active_title):
         pyautogui.press("space")
         return "Toggled play/pause."
     if any(w in cmd for w in ("close tab", "tab band")):
-        focus_previous_if_self()
+        win = focus_previous_if_self()
+        if "hybrid continuous mic" in win.lower():
+            return "Protected: refused to close Hybrid Continuous Mic tab."
         pyautogui.hotkey("ctrl", "w")
         return "Closed active tab."
     if cmd in ("click", "left click"):
@@ -373,6 +394,7 @@ def try_local_command(text, active_title):
         pyautogui.rightClick()
         return "Right-clicked."
 
+    # Always open a fresh tab for search (protects mic & Gemini tabs)
     if "youtube" in cmd and "search" in cmd:
         q = extract_search_query(raw)
         if q:
@@ -383,35 +405,29 @@ def try_local_command(text, active_title):
         if q:
             open_in_edge(f"https://www.google.com/search?q={quote_plus(q)}")
             return f"Searching '{q}' in Microsoft Edge."
-    if ("new tab" in cmd or "google" in cmd) and "search" in cmd:
+    if any(k in cmd for k in ("new tab", "naya tab", "naya type", "nayatab", "google")) and "search" in cmd:
         q = extract_search_query(raw)
         if q:
             webbrowser.open(f"https://www.google.com/search?q={quote_plus(q)}")
             return f"Searching Google for '{q}'."
 
-    if cmd.startswith("search ") or "search karo" in cmd:
-        query = re.sub(r"^(search|youtube par|youtube pe)\s+|\s*search karo$", "", raw, flags=re.IGNORECASE).strip()
+    if cmd.startswith("search ") or "search karo" in cmd or "search karun" in cmd:
+        query = extract_search_query(raw)
         if query:
             win = focus_previous_if_self()
-            win_low = win.lower()
-            if "youtube" in win_low:
+            if "youtube" in win.lower():
                 pyautogui.press("/")
                 time.sleep(0.15)
                 pyautogui.write(query, interval=0.02)
                 pyautogui.press("enter")
                 return f"Searched '{query}' on YouTube ({win})."
-            if any(b in win_low for b in ("chrome", "edge", "brave", "firefox")):
-                pyautogui.hotkey("ctrl", "k")
-                time.sleep(0.15)
-                pyautogui.write(query, interval=0.02)
-                pyautogui.press("enter")
-                return f"Searched '{query}' in browser ({win})."
-            return None
+            webbrowser.open(f"https://www.google.com/search?q={quote_plus(query)}")
+            return f"Opened new search tab for '{query}'."
 
     if any(sep in cmd for sep in (" and ", " aur ", " then ", " phir ")):
         return None
 
-    if cmd in ("new tab", "open new tab"):
+    if cmd == "new tab" or (any(p in cmd for p in ("new tab", "naya tab", "naya type")) and open_verb):
         webbrowser.open("https://www.google.com")
         return "Opened a new browser tab."
     if "youtube" in cmd and open_verb:
@@ -466,6 +482,10 @@ def execute_ai_result(data, user_label):
         if action == "scroll":
             pyautogui.scroll(int(data.get("amount", -600)))
         elif action == "hotkey" and data.get("keys"):
+            keys_low = [str(k).lower() for k in data["keys"]]
+            if "hybrid continuous mic" in win.lower() and keys_low in (["ctrl", "w"], ["ctrl", "k"], ["ctrl", "l"]):
+                log("[PROTECTED] Blocked shortcut on Hybrid Continuous Mic tab.")
+                return
             pyautogui.hotkey(*data["keys"])
         elif action == "click":
             pyautogui.click()
@@ -474,11 +494,11 @@ def execute_ai_result(data, user_label):
         elif action == "search_active" and data.get("query"):
             if "youtube" in win.lower():
                 pyautogui.press("/")
+                time.sleep(0.15)
+                pyautogui.write(data["query"], interval=0.02)
+                pyautogui.press("enter")
             else:
-                pyautogui.hotkey("ctrl", "k")
-            time.sleep(0.15)
-            pyautogui.write(data["query"], interval=0.02)
-            pyautogui.press("enter")
+                webbrowser.open(f"https://www.google.com/search?q={quote_plus(data['query'])}")
         log(f"[GUI] {say or action}")
         remember(user_label, f"GUI action: {action} {say}")
         return
@@ -556,6 +576,41 @@ def process_text(text):
             active_req_id = None
         log("[BRIDGE] Failed to send. Reconnecting...")
 
+# --- MIC TOGGLE (1-click background Continuous Mic) ---
+def set_mic_status(state, note=""):
+    global mic_is_on
+    was_on = mic_is_on
+    if state == "listening":
+        mic_is_on = True
+        root.after(0, lambda: mic_btn.config(text="Mic: ON (Click to Stop)", bg="#dc2626"))
+        if not was_on:
+            log("[MIC] Continuous Mic ON — dubara click karne tak chalta rahega.")
+    elif state == "error":
+        mic_is_on = False
+        root.after(0, lambda: mic_btn.config(text="Mic: OFF (Click to Start)", bg="#16a34a"))
+        if note:
+            log(f"[MIC ERROR] {note}")
+    else:
+        mic_is_on = False
+        root.after(0, lambda: mic_btn.config(text="Mic: OFF (Click to Start)", bg="#16a34a"))
+        if was_on:
+            log("[MIC] Continuous Mic OFF.")
+
+def toggle_mic():
+    if active_ws is None:
+        log("[MIC] Chrome Extension connected nahi hai — Chrome khol kar dubara click karo.")
+        return
+    if mic_is_on:
+        send_ws_json({"type": "mic_control", "action": "stop"})
+        log("[MIC] Stopping...")
+    else:
+        mic_btn.config(text="Mic: Starting...", bg="#d97706")
+        if send_ws_json({"type": "mic_control", "action": "start"}):
+            log("[MIC] Starting background mic...")
+        else:
+            mic_btn.config(text="Mic: OFF (Click to Start)", bg="#16a34a")
+            log("[MIC] Signal send nahi hua — extension reconnect hone do.")
+
 # --- AUTO-RUN WATCHER ---
 def cancel_auto_run():
     global auto_run_after_id
@@ -581,10 +636,6 @@ def on_entry_change(*_args):
         return
     auto_run_after_id = root.after(AUTO_RUN_DELAY_MS, auto_submit_if_ready)
 
-def trigger_win_voice():
-    entry.focus_force()
-    root.after(120, lambda: pyautogui.hotkey("win", "h"))
-
 def run_command(event=None):
     cancel_auto_run()
     text = entry_var.get().strip()
@@ -593,12 +644,21 @@ def run_command(event=None):
     entry_var.set("")
     threading.Thread(target=process_text, args=(text,), daemon=True).start()
 
+def on_close():
+    if active_ws is not None and mic_is_on:
+        try:
+            send_ws_json({"type": "mic_control", "action": "stop"})
+        except Exception:
+            pass
+    root.destroy()
+
 # --- Floating UI ---
 root = tk.Tk()
 root.title("Hybrid System Agent")
 root.geometry("460x400")
 root.attributes("-topmost", True)
 root.configure(bg="#111827")
+root.protocol("WM_DELETE_WINDOW", on_close)
 
 status_label = tk.Label(root, text="Bridge: Waiting for Chrome Extension...", bg="#111827", fg="#fbbf24", font=("Segoe UI", 9, "bold"))
 status_label.pack(fill="x", padx=10, pady=(6, 0))
@@ -626,8 +686,9 @@ entry.bind("<Return>", run_command)
 btn_frame = tk.Frame(root, bg="#111827")
 btn_frame.pack(pady=(0, 4))
 
-tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=14).pack(side="left", padx=6)
-tk.Button(btn_frame, text="Win+H Backup", command=trigger_win_voice, bg="#16a34a", fg="white", width=14).pack(side="left", padx=6)
+tk.Button(btn_frame, text="Run", command=run_command, bg="#2563eb", fg="white", width=12).pack(side="left", padx=6)
+mic_btn = tk.Button(btn_frame, text="Mic: OFF (Click to Start)", command=toggle_mic, bg="#16a34a", fg="white", width=22)
+mic_btn.pack(side="left", padx=6)
 
 auto_chk = tk.Checkbutton(
     root,
@@ -644,6 +705,5 @@ auto_chk = tk.Checkbutton(
 auto_chk.pack(pady=(0, 8))
 
 threading.Thread(target=start_ws_server, daemon=True).start()
-log("Ready! API-free mode + Localhost WebSocket Bridge + Auto-Run ON.")
-log("Any text entered, pasted, or dictated will auto-run after 1.2s.")
+log("Ready! Click 'Mic: OFF (Click to Start)' once for hands-free voice.")
 root.mainloop()
